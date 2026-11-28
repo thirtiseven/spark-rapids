@@ -31,11 +31,17 @@ class SQLExecPlugin extends (SparkSessionExtensions => Unit) {
     extensions.injectQueryStagePrepRule(queryStagePrepOverrides)
     extensions.injectPlannerStrategy(_ => strategyRules)
     extensions.injectOptimizerRule(runtimeBloomFilterRule)
+    extensions.injectOptimizerRule(preExpandAggRule)
   }
 
   private def runtimeBloomFilterRule(
       sparkSession: SparkSession): Rule[org.apache.spark.sql.catalyst.plans.logical.LogicalPlan] = {
     ShimLoader.newGpuRuntimeBloomFilterRule(sparkSession)
+  }
+
+  private def preExpandAggRule(
+      sparkSession: SparkSession): Rule[org.apache.spark.sql.catalyst.plans.logical.LogicalPlan] = {
+    ShimLoader.newGpuPreExpandAggRule(sparkSession)
   }
 
   private def columnarOverrides(sparkSession: SparkSession): ColumnarRule = {

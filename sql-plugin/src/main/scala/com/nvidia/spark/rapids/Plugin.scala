@@ -788,6 +788,11 @@ class RapidsExecutorPlugin extends ExecutorPlugin with Logging {
                 case _: Throwable => // best-effort background warmup
               }
               try {
+                com.nvidia.spark.rapids.jni.WholeStageNative.warmupLtoHelpers()
+              } catch {
+                case _: Throwable =>
+              }
+              try {
                 val vxLib = System.getenv("VORTEX_CUDA_FFI_LIB")
                 if (vxLib != null && vxLib.nonEmpty) {
                   Class.forName("com.nvidia.spark.rapids.jni.VortexNative")

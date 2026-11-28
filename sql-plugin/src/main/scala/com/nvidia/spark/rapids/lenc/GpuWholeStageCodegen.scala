@@ -725,10 +725,14 @@ object GpuWholeStageCodegenRewrite {
         cur = peelCoalesce(f.child)
       case _ =>
     }
-    // Fix Regression #3: Only use 2-pass StageIR_Mat when a selective fact Filter is present
-    // (eliminates rows before scatter so 2-pass wins; skips filterless ~100%-survival 1-dim
-    // date_dim joins like Q75 where 2-pass HBM reads lose to 1-pass cudf::gather!).
-    if (factFilterOpt.isEmpty) return None
+    // Fix Regression #3: Only use 2-pass StageIR_Mat when a genuinely selective (non-IsNotNull!)
+    // fact Filter is present (eliminates rows before scatter so 2-pass wins; skips Q75 etc.!).
+    def isNonTrivialGpuFilter(e: Expression): Boolean = e match {
+      case _: GpuIsNotNull | _: org.apache.spark.sql.catalyst.expressions.IsNotNull => false
+      case org.apache.spark.sql.rapids.GpuAnd(l, r) => isNonTrivialGpuFilter(l) || isNonTrivialGpuFilter(r)
+      case _ => true
+    }
+    if (!factFilterOpt.exists(isNonTrivialGpuFilter)) return None
     val factPlan = cur
     if (isTinyPlanForJit(factPlan, 64L * 1024L * 1024L)) return None
 

@@ -57,6 +57,7 @@ class GpuPreExpandAggRule(spark: SparkSession) extends Rule[LogicalPlan] {
           if projections.length >= minProjs &&
             !child.isInstanceOf[Aggregate] &&
             !isAlreadyPreAgged(child) &&
+            child.find(_.isInstanceOf[org.apache.spark.sql.catalyst.plans.logical.Union]).isEmpty &&
             totalLeafScanBytes(child) >= minChildBytes =>
         tryRewrite(agg, expand, child).getOrElse(agg)
     }

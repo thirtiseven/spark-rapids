@@ -1024,18 +1024,20 @@ class GpuTransitionOverrides(sparkSession: SparkSession = null) extends Rule[Spa
         if (rapidsConf.shuffledHashJoinOptimizeShuffle || rapidsConf.useShuffledSymmetricHashJoin) {
           updatedPlan = shuffledHashJoinOptimizeShuffle(updatedPlan)
         }
-        // P0: Single O(n) feature probe to short-circuit inapplicable custom rewrites across
+        // P0/P2: Single O(n) feature probe to short-circuit inapplicable custom rewrites across
         // 500-800 AQE stage re-plannings per benchmark!
         var hasGpuAgg = false
         var hasGpuBhj = false
+        var hasGpuShj = false
         var gpuShuffleCnt = 0
         updatedPlan.foreach {
           case _: GpuHashAggregateExec => hasGpuAgg = true
           case _: org.apache.spark.sql.rapids.execution.GpuBroadcastHashJoinExecBase => hasGpuBhj = true
+          case _: GpuShuffledHashJoinExec => hasGpuShj = true
           case _: GpuShuffleExchangeExecBase => gpuShuffleCnt += 1
           case _ =>
         }
-        if (hasGpuAgg) {
+        if (hasGpuAgg || hasGpuBhj || hasGpuShj || gpuShuffleCnt > 0) {
           updatedPlan = com.nvidia.spark.rapids.lenc.GpuWholeStageCodegenRewrite(updatedPlan)
         }
         if (hasGpuBhj) {

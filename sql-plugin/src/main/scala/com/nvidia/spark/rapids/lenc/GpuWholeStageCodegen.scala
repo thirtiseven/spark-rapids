@@ -129,11 +129,18 @@ object GpuWholeStageCodegenRewrite {
     if (!SQLConf.get.getConfString(GpuLencFusedAgg.FUSED_AGG_CONF, "false").toBoolean) {
       return plan
     }
-    plan.transformUp {
+    // Pass 1: Fuse full StarJoin -> Agg pipelines FIRST so lower GpuProjectExec nodes don't
+    // steal the star-join chain away from GpuWholeStageStarJoinAggExec!
+    val afterAgg = plan.transformUp {
       case agg: GpuHashAggregateExec =>
         tryFuseWholeStageAgg(agg).getOrElse(agg)
+    }
+    // Pass 2: Fuse remaining No-Agg StarJoin+Project, ShuffledJoin+Filter/Project, and Shuffle pipelines!
+    afterAgg.transformUp {
       case p: GpuProjectExec =>
-        tryFuseShuffledJoinMaterialize(p).getOrElse(p)
+        tryFuseStarJoinProjectMaterialize(p)
+          .orElse(tryFuseShuffledJoinMaterialize(p))
+          .getOrElse(p)
       case f: GpuFilterExec =>
         tryFuseShuffledJoinMaterialize(f).getOrElse(f)
       case shuf: GpuShuffleExchangeExecBase =>
@@ -332,7 +339,11 @@ object GpuWholeStageCodegenRewrite {
 
     val groupExprs = agg.groupingExpressions.map(g => rewriteAliases(GpuLencFusedAgg.inlineProjectMap(g, topProjMap)))
     val factAttrIds = factIdToOrd.keySet
-    if (k >= 1 && groupExprs.exists(ge => ge.references.exists(a => factAttrIds.contains(a.exprId)))) {
+    // P2-B: Allow fixed-width numeric/date fact-table group keys (e.g. ss_customer_sk, ss_item_sk,
+    // ss_store_sk, l_orderkey) since whole_stage_jit.cu handles high-card hash-table overflow via
+    // automatic flushed_tables + row_progress rehash up to 8M slots (zero OOM, 100% exact!).
+    val hasFactGroupKey = groupExprs.exists(ge => ge.references.exists(a => factAttrIds.contains(a.exprId)))
+    if (hasFactGroupKey && groupExprs.exists(_.dataType == StringType)) {
       return None
     }
 
@@ -661,6 +672,190 @@ object GpuWholeStageCodegenRewrite {
       scatterPtx = scatterPtx)
 
     Some(shuf.withNewChildren(Seq(fusedChild)))
+  }
+
+  /**
+   * P2-C: Fuses No-Agg `GpuProjectExec -> k >= 1 GpuBroadcastHashJoinExec(Inner|LeftSemi|LeftAnti, BuildRight)
+   * -> optional GpuFilterExec -> factPlan` into ONE StageIR two-pass MaterializeSink kernel
+   * (`GpuWholeStageStarJoinMaterializeExec`), covering Q4/Q11/Q23/Q78/Q93/Q50/Q14/Q64 & TPC-H Q03..Q21!
+   */
+  private def tryFuseStarJoinProjectMaterialize(top: GpuProjectExec): Option[SparkPlan] = {
+    if (top.output.isEmpty || top.output.length > MAX_FACT_COLS ||
+        !top.output.forall(a => isCodegenLeafType(a.dataType))) {
+      return None
+    }
+    val topProjMap = extractProjectMap(top.projectList)
+    val hasComputedProj = top.projectList.exists {
+      case _: Attribute => false
+      case GpuAlias(_: Attribute, _) | Alias(_: Attribute, _) => false
+      case _ => true
+    }
+
+    var cur = peelCoalesce(top.child)
+    val joins = mutable.ArrayBuffer.empty[GpuBroadcastHashJoinExecBase]
+    val projMaps = mutable.ArrayBuffer.empty[Map[ExprId, Attribute]]
+
+    var keepWalking = true
+    while (keepWalking && joins.length < MAX_DIMS) {
+      cur match {
+        case bhj: GpuBroadcastHashJoinExecBase
+            if bhj.buildSide == GpuBuildRight &&
+              toStageJoinMode(bhj.joinType).isDefined &&
+              bhj.condition.isEmpty &&
+              bhj.leftKeys.length == 1 && bhj.rightKeys.length == 1 &&
+              isJoinKeyType(bhj.leftKeys.head.dataType) &&
+              bhj.leftKeys.head.dataType == bhj.rightKeys.head.dataType &&
+              bhj.leftKeys.head.isInstanceOf[Attribute] &&
+              bhj.rightKeys.head.isInstanceOf[Attribute] &&
+              GpuFusedStarJoinRewrite.resolveBroadcastExchange(bhj.right).isDefined =>
+          joins += bhj
+          cur = peelCoalesce(bhj.left)
+        case p: GpuProjectExec if joins.nonEmpty =>
+          isPassThroughProject(p.projectList) match {
+            case Some(pm) =>
+              projMaps += pm
+              cur = peelCoalesce(p.child)
+            case None => keepWalking = false
+          }
+        case _ => keepWalking = false
+      }
+    }
+    val k = joins.length
+    if (k == 0) return None
+
+    var factFilterOpt: Option[Expression] = None
+    cur match {
+      case f: GpuFilterExec =>
+        factFilterOpt = Some(unwrapJit(f.condition))
+        cur = peelCoalesce(f.child)
+      case _ =>
+    }
+    // Only fuse when we actually eliminate a computed Project expression or Filter pass (let pure
+    // pass-through multi-dim StarJoins stay on GpuFusedStarJoinExec which handles String cols too!)
+    if (!hasComputedProj && factFilterOpt.isEmpty) return None
+    val factPlan = cur
+    if (isTinyPlanForJit(factPlan)) return None
+
+    def rewriteAliases(e: Expression): Expression = {
+      var res = e
+      projMaps.foreach { pm =>
+        res = res.transformDown {
+          case a: Attribute if pm.contains(a.exprId) => pm(a.exprId)
+        }
+      }
+      res
+    }
+
+    val orderedJoins = joins.reverse.toArray
+    val dimPlans = orderedJoins.map(_.right)
+    val factIdToOrd = factPlan.output.zipWithIndex.map { case (a, i) => a.exprId -> i }.toMap
+    val dimIdToLoc = mutable.HashMap.empty[ExprId, (Int, Int)]
+    for (d <- 0 until k) {
+      if (orderedJoins(d).joinType == Inner) {
+        dimPlans(d).output.zipWithIndex.foreach { case (a, ord) =>
+          dimIdToLoc.put(a.exprId, (d, ord))
+        }
+      }
+    }
+
+    val probeKeySrcTbl = new Array[Int](k)
+    val probeKeySrcOrd = new Array[Int](k)
+    val dimKeyOrds = new Array[Int](k)
+    for (d <- 0 until k) {
+      val bhj = orderedJoins(d)
+      val lk = rewriteAliases(bhj.leftKeys.head).asInstanceOf[Attribute]
+      factIdToOrd.get(lk.exprId) match {
+        case Some(ord) =>
+          probeKeySrcTbl(d) = -1; probeKeySrcOrd(d) = ord
+        case None =>
+          dimIdToLoc.get(lk.exprId) match {
+            case Some((prevD, ord)) if prevD < d =>
+              probeKeySrcTbl(d) = prevD; probeKeySrcOrd(d) = ord
+            case _ => return None
+          }
+      }
+      val rk = bhj.rightKeys.head.asInstanceOf[Attribute]
+      val dOrd = dimPlans(d).output.indexWhere(_.exprId == rk.exprId)
+      if (dOrd < 0) return None
+      dimKeyOrds(d) = dOrd
+    }
+
+    val factSlotMap = mutable.LinkedHashMap.empty[Int, Int]
+    val dimSlotMap = mutable.LinkedHashMap.empty[(Int, Int), Int]
+    def allocFact(ord: Int): Int = factSlotMap.getOrElseUpdate(ord, factSlotMap.size)
+    def allocDim(dIdx: Int, ord: Int): Int = dimSlotMap.getOrElseUpdate((dIdx, ord), dimSlotMap.size)
+    for (d <- 0 until k) {
+      if (probeKeySrcTbl(d) == -1) allocFact(probeKeySrcOrd(d))
+      else allocDim(probeKeySrcTbl(d), probeKeySrcOrd(d))
+    }
+
+    val outExprs = top.output.map(a => rewriteAliases(GpuLencFusedAgg.inlineProjectMap(a, topProjMap)))
+    val cleanFactFilter = factFilterOpt.map(rewriteAliases)
+
+    def collectCols(e: Expression): Boolean = {
+      var ok = true
+      e.foreach {
+        case a: Attribute =>
+          factIdToOrd.get(a.exprId) match {
+            case Some(ord) if isCodegenLeafType(a.dataType) || a.dataType == StringType => allocFact(ord)
+            case Some(_) => ok = false
+            case None =>
+              dimIdToLoc.get(a.exprId) match {
+                case Some((dIdx, ord)) if isCodegenLeafType(a.dataType) => allocDim(dIdx, ord)
+                case _ => ok = false
+              }
+          }
+        case _ =>
+      }
+      ok
+    }
+    if (cleanFactFilter.exists(e => !collectCols(e))) return None
+    if (outExprs.exists(e => !collectCols(e))) return None
+    if (factSlotMap.size > MAX_FACT_COLS || dimSlotMap.size > MAX_DIM_COLS) return None
+
+    val initialEnv: VarEnv = factSlotMap.map { case (ord, slot) =>
+      val a = factPlan.output(ord)
+      a.exprId -> FactCol(slot, a.dataType)
+    }.toMap
+
+    val ops = mutable.ArrayBuffer.empty[StageOp]
+    cleanFactFilter.foreach(fe => ops += FilterOp(fe))
+    for (d <- 0 until k) {
+      val jMode = toStageJoinMode(orderedJoins(d).joinType).get
+      val keyAttr = if (probeKeySrcTbl(d) == -1) factPlan.output(probeKeySrcOrd(d))
+                    else dimPlans(probeKeySrcTbl(d)).output(probeKeySrcOrd(d))
+      val dBindings = if (jMode == JoinInner) {
+        dimSlotMap.collect {
+          case ((dIdx, ord), slot) if dIdx == d =>
+            val a = dimPlans(d).output(ord)
+            (a.exprId, slot, a.dataType)
+        }.toSeq
+      } else Seq.empty
+      ops += HashProbeOp(d, keyAttr, dBindings, jMode)
+    }
+
+    val (countBody, scatterBody, constBits, preambleFlags) = StageCompiler.compileTwoPass(
+      initialEnv, ops.toSeq, None, outExprs).getOrElse(return None)
+    val countPtx = WholeStageNative.tryCompileToPtxCpuOnly(countBody, "ws_part_count", preambleFlags)
+    val scatterPtx = WholeStageNative.tryCompileToPtxCpuOnly(scatterBody, "ws_part_scatter", preambleFlags)
+    val dimSpecs = dimSlotMap.keys.toArray
+
+    Some(GpuWholeStageStarJoinMaterializeExec(
+      output = top.output,
+      factPlan = factPlan,
+      dimPlans = dimPlans.toSeq,
+      factOrds = factSlotMap.keys.toSeq,
+      dimKeyOrds = dimKeyOrds.toSeq,
+      dimIsAnti = orderedJoins.map(_.joinType == LeftAnti).toSeq,
+      dimColTableIdx = dimSpecs.map(_._1).toSeq,
+      dimColOrd = dimSpecs.map(_._2).toSeq,
+      outTypes = top.output.map(_.dataType),
+      countBody = countBody,
+      scatterBody = scatterBody,
+      constBits = constBits.toSeq,
+      preambleFlags = preambleFlags,
+      countPtx = countPtx,
+      scatterPtx = scatterPtx))
   }
 
   /**
@@ -1605,4 +1800,175 @@ case class GpuWholeStageShuffledJoinExec(
 
   override def simpleString(maxFields: Int): String =
     s"GpuWholeStageShuffledJoin(anti=$isAnti, outCols=${output.length})"
+}
+
+/**
+ * P2-C: Fused No-Agg Star Broadcast Join + Filter + Project Materialization via StageIR two-pass!
+ * Eliminates intermediate join gather maps, cudf::gather wide-table writes, and Project AstJit HBM.
+ */
+case class GpuWholeStageStarJoinMaterializeExec(
+    output: Seq[Attribute],
+    factPlan: SparkPlan,
+    dimPlans: Seq[SparkPlan],
+    factOrds: Seq[Int],
+    dimKeyOrds: Seq[Int],
+    dimIsAnti: Seq[Boolean],
+    dimColTableIdx: Seq[Int],
+    dimColOrd: Seq[Int],
+    outTypes: Seq[DataType],
+    countBody: String,
+    scatterBody: String,
+    constBits: Seq[Long],
+    preambleFlags: Int,
+    countPtx: Array[Byte] = null,
+    scatterPtx: Array[Byte] = null) extends SparkPlan with GpuExec {
+
+  override def doCanonicalize(): SparkPlan = {
+    copy(
+      output = output.zipWithIndex.map { case (a, i) =>
+        org.apache.spark.sql.catalyst.expressions.AttributeReference(s"c$i", a.dataType, a.nullable)(org.apache.spark.sql.catalyst.expressions.ExprId(i))
+      },
+      factPlan = factPlan.canonicalized,
+      dimPlans = dimPlans.map(_.canonicalized),
+      countPtx = null,
+      scatterPtx = null)
+  }
+
+  override def children: Seq[SparkPlan] = Seq(factPlan) ++ dimPlans
+  override def outputPartitioning: Partitioning = factPlan.outputPartitioning
+  override def supportsColumnar: Boolean = true
+  override lazy val additionalMetrics: Map[String, GpuMetric] = Map(
+    OP_TIME_LEGACY -> createNanoTimingMetric(MODERATE_LEVEL, DESCRIPTION_OP_TIME_LEGACY))
+  override def simpleString(maxFields: Int): String =
+    s"GpuWholeStageStarJoinMaterialize(dims=${dimPlans.length}, cols=${output.length})"
+
+  override protected def doExecute(): RDD[InternalRow] =
+    throw new UnsupportedOperationException("GpuWholeStageStarJoinMaterializeExec requires columnar execution")
+
+  override def internalDoExecuteColumnar(): RDD[ColumnarBatch] = {
+    val numOutputRows = gpuLongMetric(NUM_OUTPUT_ROWS)
+    val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
+    val opTime = gpuLongMetric(OP_TIME_LEGACY)
+
+    val k = dimPlans.length
+    val bcasts = dimPlans.map(p => p.executeBroadcast[Any]())
+    val dimSchemas = dimPlans.map(_.schema).toArray
+    val fOrds = factOrds.toArray
+    val dKeyOrds = dimKeyOrds.toArray
+    val dIsAnti = dimIsAnti.toArray
+    val dColTbl = dimColTableIdx.toArray
+    val dColOrd = dimColOrd.toArray
+    val oTypes = outTypes.toArray
+    val cBody = countBody
+    val sBody = scatterBody
+    val cBits = constBits.toArray
+    val pFlags = preambleFlags
+    val cPtx = countPtx
+    val sPtx = scatterPtx
+
+    factPlan.executeColumnar().mapPartitions { batchIter =>
+      new Iterator[ColumnarBatch] {
+        private var initialized = false
+        private var closed = false
+        private var anyDimEmpty = false
+        private val dimBatches = new Array[ColumnarBatch](k)
+        private val probeTables = new Array[WholeStageNative.ProbeTable](k)
+        private var probeHandles: Array[Long] = Array.empty
+        private var dimViews: Array[ColumnView] = Array.empty
+        private var nextBatch: ColumnarBatch = _
+
+        Option(TaskContext.get()).foreach { tc =>
+          tc.addTaskCompletionListener[Unit](_ => {
+            if (nextBatch != null) { nextBatch.safeClose(); nextBatch = null }
+            cleanup()
+          })
+        }
+
+        private def cleanup(): Unit = {
+          if (!closed) {
+            closed = true
+            probeTables.indices.foreach { i =>
+              if (probeTables(i) != null) { probeTables(i).safeClose(); probeTables(i) = null }
+            }
+            dimBatches.indices.foreach { i =>
+              if (dimBatches(i) != null) { dimBatches(i).safeClose(); dimBatches(i) = null }
+            }
+          }
+        }
+
+        private def initDims(): Unit = {
+          initialized = true
+          GpuSemaphore.acquireIfNecessary(TaskContext.get())
+          opTime.ns {
+            var d = 0
+            while (d < k && !anyDimEmpty) {
+              val db = GpuBroadcastHelper.getBroadcastBatch(bcasts(d), dimSchemas(d))
+              dimBatches(d) = db
+              if (db.numRows() == 0 && !dIsAnti(d)) {
+                anyDimEmpty = true
+              } else {
+                val keyCv = db.column(dKeyOrds(d)).asInstanceOf[GpuColumnVector].getBase
+                probeTables(d) = WholeStageNative.buildProbeTable(keyCv)
+              }
+              d += 1
+            }
+            if (!anyDimEmpty) {
+              probeHandles = probeTables.map(_.getNativeHandle)
+              dimViews = dColTbl.indices.map { i =>
+                dimBatches(dColTbl(i)).column(dColOrd(i)).asInstanceOf[GpuColumnVector].getBase.asInstanceOf[ColumnView]
+              }.toArray
+            }
+          }
+          if (anyDimEmpty) {
+            while (batchIter.hasNext) { withResource(batchIter.next()) { _ => } }
+            cleanup()
+          }
+        }
+
+        private def advance(): Unit = {
+          if (!initialized) initDims()
+          if (anyDimEmpty || closed) return
+          val outDTypes = oTypes.map(GpuColumnVector.getNonNestedRapidsType)
+          val cProg = WholeStageProgramPool.getProgram(cBody, "ws_part_count", pFlags, cPtx)
+          val sProg = WholeStageProgramPool.getProgram(sBody, "ws_part_scatter", pFlags, sPtx)
+          while (nextBatch == null && batchIter.hasNext) {
+            withResource(batchIter.next()) { b =>
+              val nr = b.numRows()
+              if (nr > 0) {
+                opTime.ns {
+                  val fViews = fOrds.map(o =>
+                    b.column(o).asInstanceOf[GpuColumnVector].getBase.asInstanceOf[ColumnView])
+                  withResource(WholeStageNative.runStageMaterialize(
+                    cProg, sProg, fViews, nr, probeHandles, dimViews, outDTypes, cBits)) { outTbl =>
+                    if (outTbl.getRowCount > 0) {
+                      numOutputRows += outTbl.getRowCount
+                      numOutputBatches += 1
+                      nextBatch = GpuColumnVector.from(outTbl, oTypes)
+                    }
+                  }
+                }
+              }
+            }
+          }
+          if (nextBatch == null) cleanup()
+        }
+
+        override def hasNext: Boolean = {
+          if (nextBatch == null && !closed) advance()
+          nextBatch != null
+        }
+
+        override def next(): ColumnarBatch = {
+          if (!hasNext) throw new NoSuchElementException("empty whole-stage star join materialize")
+          val ret = nextBatch
+          nextBatch = null
+          ret
+        }
+      }
+    }
+  }
+
+  override protected def withNewChildrenInternal(
+      newChildren: IndexedSeq[SparkPlan]): GpuWholeStageStarJoinMaterializeExec =
+    copy(factPlan = newChildren.head, dimPlans = newChildren.tail)
 }

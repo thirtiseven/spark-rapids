@@ -126,7 +126,8 @@ object GpuWholeStageCodegenRewrite {
   }
 
   def apply(plan: SparkPlan): SparkPlan = {
-    if (!SQLConf.get.getConfString(GpuLencFusedAgg.FUSED_AGG_CONF, "false").toBoolean) {
+    if (!SQLConf.get.getConfString(GpuLencFusedAgg.FUSED_AGG_CONF, "false").toBoolean ||
+        GpuDictionaryUtils.jitMode() == "off") {
       return plan
     }
     // Pass 1: Fuse full StarJoin -> Agg pipelines FIRST so lower GpuProjectExec nodes don't
@@ -171,7 +172,7 @@ object GpuWholeStageCodegenRewrite {
   }
 
   /** Unwinds a star-join + optional filter/project chain into clean StageIR operators! */
-  private def isTinyPlanForJit(plan: SparkPlan, minBytes: Long = 16L * 1024L * 1024L): Boolean = {
+  private def isTinyPlanForJit(plan: SparkPlan, minBytes: Long): Boolean = {
     try {
       plan match {
         case fsse: GpuFileSourceScanExec =>
@@ -538,7 +539,16 @@ object GpuWholeStageCodegenRewrite {
     }
 
     val directVortexScan = isDirectCompressedVortexScan(factPlan)
-    if (!directVortexScan && isTinyPlanForJit(factPlan)) {
+    val jitMode = GpuDictionaryUtils.jitMode()
+    // "on" uses 16 MiB gate for max Warm coverage; "auto" uses 256 MiB (non-Vortex) / 64 MiB (Vortex)
+    val minStageBytes = if (jitMode == "on") {
+      16L * 1024L * 1024L
+    } else if (directVortexScan) {
+      64L * 1024L * 1024L
+    } else {
+      256L * 1024L * 1024L
+    }
+    if (isTinyPlanForJit(factPlan, minStageBytes)) {
       return None
     }
     var extraPFlags = 0

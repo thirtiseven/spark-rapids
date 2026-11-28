@@ -401,14 +401,37 @@ object JoinImpl {
    * @param nullEquality if nulls should eb equal or not
    * @return the gather maps to use
    */
+  private lazy val joinAstJitMinRowsDefault: Long = {
+    try {
+      val sc = org.apache.spark.SparkEnv.get
+      if (sc != null) {
+        val isTest = sc.conf.getBoolean("spark.rapids.sql.test.enabled", false)
+        val defVal = if (isTest) 0L else 1048576L
+        sc.conf.getLong("spark.rapids.sql.joinAstJit.minRows", defVal)
+      } else {
+        0L
+      }
+    } catch {
+      case _: Throwable => 0L
+    }
+  }
+
   private def mixedInnerJoinMaybeJit(
       leftKeys: Table, rightKeys: Table,
       leftTable: Table, rightTable: Table,
       compiledCondition: CompiledExpression,
       nullEquality: NullEquality): Array[GatherMap] = {
+    val mode = GpuDictionaryUtils.jitMode()
+    val maxRows = math.max(leftTable.getRowCount, rightTable.getRowCount)
+    val modeAllows = mode match {
+      case "off" => false
+      case "on" => true
+      case _ => maxRows >= joinAstJitMinRowsDefault
+    }
     val useJit = org.apache.spark.sql.internal.SQLConf.get
       .getConfString("spark.rapids.sql.joinAstJitEnabled", "false").toBoolean &&
-      hasJitHandle(compiledCondition)
+      hasJitHandle(compiledCondition) &&
+      modeAllows
     if (useJit) {
       val eqMaps = JoinPrimitives.hashInnerJoin(leftKeys, rightKeys, nullEquality == NullEquality.EQUAL)
       withResource(eqMaps) { maps =>

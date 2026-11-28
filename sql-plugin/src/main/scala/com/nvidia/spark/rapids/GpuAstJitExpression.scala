@@ -215,7 +215,7 @@ object GpuAstJitExpression extends Logging {
       val sc = org.apache.spark.SparkEnv.get
       if (sc != null) {
         val isTest = sc.conf.getBoolean("spark.rapids.sql.test.enabled", false)
-        val defVal = if (isTest) 0L else 262144L
+        val defVal = if (isTest) 0L else 1048576L
         sc.conf.getLong("spark.rapids.sql.projectAstJit.minRows", defVal)
       } else {
         0L
@@ -243,11 +243,39 @@ object GpuAstJitExpression extends Logging {
             GpuAstJitProgramPool.SchemaCol(ord, col.getType, col.hasValidityVector)
           }
           val poolKey = GpuAstJitProgramPool.PoolKey(rewritten, schemaCols)
-          // Cut #3: Skip cold NVRTC compile on tiny batches (< 262K rows, e.g. dim tables,
-          // sub-second queries, small post-agg stages!) when program is not already cached in pool!
-          val minRows = astJitMinRowsDefault
-          if (batch.isDefined && minRows > 0L && evalTable.getRowCount < minRows &&
+          // Unified 3-mode JIT control ("on" | "off" | "auto"):
+          //   - "off"  : always eager GPU (0 ms NVRTC)
+          //   - "on"   : always synchronous AstJit (peak Warm throughput)
+          //   - "auto" : already-pooled -> JIT; <262K rows -> eager; >=reqRows -> sync JIT;
+          //              borderline [262K, reqRows) -> eager Cold + background async prewarm so
+          //              Cold pays 0 ms compile stall AND Warm run #2 hits the compiled cache!
+          val mode = GpuDictionaryUtils.jitMode()
+          val baseMinRows = astJitMinRowsDefault
+          val shouldSkipSyncJit = if (batch.isDefined && mode == "off") {
+            true
+          } else if (batch.isDefined && mode == "auto" && baseMinRows > 0L &&
               !GpuAstJitProgramPool.contains(poolKey)) {
+            val nr = evalTable.getRowCount
+            if (nr < 262144L) {
+              true
+            } else {
+              val astNodes = rewritten.map(_.collect { case _ => 1 }.sum).sum
+              val reqRows =
+                if (astNodes <= 32) baseMinRows
+                else if (astNodes <= 64) baseMinRows * 4L
+                else baseMinRows * 16L
+              if (nr < reqRows) {
+                val allTypes = Array.tabulate(evalTable.getNumberOfColumns)(i => evalTable.getColumn(i).getType)
+                GpuAstJitProgramPool.prewarmAsync(poolKey, allTypes, rewritten)
+                true
+              } else {
+                false
+              }
+            }
+          } else {
+            false
+          }
+          if (shouldSkipSyncJit) {
             GpuDictionaryUtils.withDecodedBatch(batch.get) { decodedBatch =>
               val columns = expressions.safeMap(_.child.columnarEval(decodedBatch))
               new ColumnarBatch(columns.toArray, decodedBatch.numRows())

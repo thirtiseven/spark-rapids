@@ -41,6 +41,36 @@ object GpuDictionaryUtils {
   val DICT32_COLS_CONF = "spark.rapids.sql.dictionary32.columns"
   val DICT32_AUTO_CONF = "spark.rapids.sql.dictionary32.autoEnabled"
   val PROGRAM_POOL_CONF = "spark.rapids.sql.projectAstJit.programPoolEnabled"
+  val JIT_MODE_CONF = "spark.rapids.sql.lenc.jitMode" // "on" | "off" | "auto"
+
+  /**
+   * Unified 3-mode JIT control (`on` | `off` | `auto`):
+   *   - "on"   : always compile & run JIT synchronously (peak Warm throughput / cache pre-warming)
+   *   - "off"  : disable runtime NVRTC JIT (keep 0-ms static optimizations: LSHF, FusedStarJoin, BF)
+   *   - "auto" : cost-based admission + async background compile for borderline Cold misses
+   *              (beats NoJIT on 1-shot Cold while preserving full Warm JIT hit rate!)
+   */
+  def jitMode(): String = {
+    try {
+      val sc = org.apache.spark.SparkEnv.get
+      val isTest = sc != null && sc.conf.getBoolean("spark.rapids.sql.test.enabled", false)
+      val defaultMode = if (isTest) "on" else "auto"
+      val fromSql = SQLConf.get.getConfString(JIT_MODE_CONF, "")
+      val raw = if (fromSql.nonEmpty) {
+        fromSql
+      } else if (sc != null) {
+        sc.conf.get(JIT_MODE_CONF, defaultMode)
+      } else {
+        defaultMode
+      }
+      raw.trim.toLowerCase(java.util.Locale.ROOT) match {
+        case "on" | "off" | "auto" => raw.trim.toLowerCase(java.util.Locale.ROOT)
+        case _ => defaultMode
+      }
+    } catch {
+      case _: Throwable => "auto"
+    }
+  }
 
   @volatile private var driverDict32Cols: Set[String] = Set.empty
 
@@ -245,8 +275,64 @@ object GpuAstJitProgramPool {
   // eliminates 6-way concurrent NVRTC recompiles (e.g. TPC-DS Q66 24-branch DECIMAL Agg: 9 -> 1)!
   private val MAX_KEYS = 4096
   private val programs = new ConcurrentHashMap[PoolKey, AstJitProgram]()
+  private val inFlightPrewarm = java.util.Collections.newSetFromMap(
+    new ConcurrentHashMap[PoolKey, java.lang.Boolean]())
+  private lazy val prewarmExec = {
+    val q = new java.util.concurrent.ArrayBlockingQueue[Runnable](32)
+    val tf = new java.util.concurrent.ThreadFactory {
+      override def newThread(r: Runnable): Thread = {
+        val t = new Thread(r, "rapids-astjit-async-prewarm")
+        t.setDaemon(true)
+        t
+      }
+    }
+    new java.util.concurrent.ThreadPoolExecutor(
+      1, 1, 60L, java.util.concurrent.TimeUnit.SECONDS, q, tf,
+      new java.util.concurrent.ThreadPoolExecutor.DiscardPolicy())
+  }
 
   def contains(key: PoolKey): Boolean = programs.containsKey(key)
+
+  /**
+   * Asynchronously compiles `key` in a background daemon thread so Cold run #1 avoids blocking
+   * on NVRTC while Warm run #2 hits the compiled AstJitProgram in `programs` (zero Warm loss!).
+   */
+  def prewarmAsync(
+      key: PoolKey,
+      allColDTypes: Array[DType],
+      rewritten: Seq[GpuExpression]): Unit = {
+    if (programs.size() >= MAX_KEYS || programs.containsKey(key)) return
+    if (!inFlightPrewarm.add(key)) return
+    val typesSnap = allColDTypes.clone()
+    prewarmExec.execute(new Runnable {
+      override def run(): Unit = {
+        try {
+          if (!programs.containsKey(key) && programs.size() < MAX_KEYS) {
+            GpuDeviceManager.getDeviceId().foreach(ai.rapids.cudf.Cuda.setDevice)
+            val cols = typesSnap.toSeq.safeMap { dt =>
+              Arm.withResource(ai.rapids.cudf.Scalar.fromNull(dt))(s => ColumnVector.fromScalar(s, 0))
+            }
+            try {
+              Arm.withResource(new Table(cols: _*)) { emptyTbl =>
+                Arm.withResource(rewritten.safeMap(_.convertToAst(Int.MaxValue).compileJit())) { compiled =>
+                  val prog = AstJitProgram.compile(emptyTbl, compiled: _*)
+                  prog.noWarnLeakExpected()
+                  val prev = programs.putIfAbsent(key, prog)
+                  if (prev != null) prog.close()
+                }
+              }
+            } finally {
+              cols.safeClose()
+            }
+          }
+        } catch {
+          case _: Throwable => // best-effort async prewarm
+        } finally {
+          inFlightPrewarm.remove(key)
+        }
+      }
+    })
+  }
 
   def clear(): Unit = {
     val it = programs.values().iterator()

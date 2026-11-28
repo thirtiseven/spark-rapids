@@ -685,11 +685,6 @@ object GpuWholeStageCodegenRewrite {
       return None
     }
     val topProjMap = extractProjectMap(top.projectList)
-    val hasComputedProj = top.projectList.exists {
-      case _: Attribute => false
-      case GpuAlias(_: Attribute, _) | Alias(_: Attribute, _) => false
-      case _ => true
-    }
 
     var cur = peelCoalesce(top.child)
     val joins = mutable.ArrayBuffer.empty[GpuBroadcastHashJoinExecBase]
@@ -730,11 +725,11 @@ object GpuWholeStageCodegenRewrite {
         cur = peelCoalesce(f.child)
       case _ =>
     }
-    // Only fuse when we actually eliminate a computed Project expression or Filter pass (let pure
-    // pass-through multi-dim StarJoins stay on GpuFusedStarJoinExec which handles String cols too!)
-    if (!hasComputedProj && factFilterOpt.isEmpty) return None
+    // Fix Regression #3: Only use 2-pass StageIR_Mat when a selective fact Filter is present
+    // (eliminates rows before scatter so 2-pass wins; skips filterless ~100%-survival 1-dim
+    // date_dim joins like Q75 where 2-pass HBM reads lose to 1-pass cudf::gather!).
+    if (factFilterOpt.isEmpty) return None
     val factPlan = cur
-    // Cut #2: Require >= 64 MiB scan for 2-pass StageIR_Mat (skips small-table 2-kernel compiles)
     if (isTinyPlanForJit(factPlan, 64L * 1024L * 1024L)) return None
 
     def rewriteAliases(e: Expression): Expression = {

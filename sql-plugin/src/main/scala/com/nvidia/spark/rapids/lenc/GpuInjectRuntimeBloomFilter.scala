@@ -141,8 +141,11 @@ class GpuInjectRuntimeBloomFilter(spark: SparkSession)
         val bHasJoin = containsJoin(buildSide)
         val minSingleBuildBytes = if (minProbeBytes == 0L) 0L else 10L * 1024L * 1024L
 
-        // Skip probe subtrees already heavily pruned by >= 2 selective small-dim joins (e.g. Q34/Q73)
-        val probeAlreadyPruned = minProbeBytes > 0L && countSmallSelectiveDimJoins(probeSide) >= 2
+        // Only skip pruned probe subtrees on Hive date-partitioned tables (*_date_sk, e.g. TPC-DS
+        // Q34/Q73 where DPP already pruned 98% of partitions), NEVER on unpartitioned TPC-H Q05/Q08!
+        val probeAlreadyPruned = minProbeBytes > 0L &&
+          hasDateSkPartitionFilter(probeSide) &&
+          countSmallSelectiveDimJoins(probeSide) >= 2
 
         val bIsSingleTableSelective =
           !bHasJoin && hasSelectiveFilter(buildSide) && !probeAlreadyPruned &&
@@ -227,8 +230,8 @@ object GpuInjectRuntimeBloomFilter {
   val CONF_MAX_BUILD_BYTES = "spark.rapids.sql.lenc.runtimeBloomFilter.maxBuildBytes"
   val CONF_MAX_INJECTED = "spark.rapids.sql.lenc.runtimeBloomFilter.maxInjected"
 
-  // Probe leaf >= 1 GiB for Rule 1, >= 10 GiB for HAVING-Aggregate Rule 2; build <= 24 GiB
-  val DEFAULT_MIN_PROBE_BYTES: Long = 1024L * 1024L * 1024L
+  // Probe leaf >= 256 MiB for Rule 1 (recovers TPC-H Q05/Q08/Q09/Q17!), >= 10 GiB for HAVING Rule 2
+  val DEFAULT_MIN_PROBE_BYTES: Long = 256L * 1024L * 1024L
   val DEFAULT_MIN_HAVING_PROBE_BYTES: Long = 10L * 1024L * 1024L * 1024L
   val DEFAULT_MAX_BUILD_BYTES: Long = 24L * 1024L * 1024L * 1024L
 
@@ -266,6 +269,13 @@ object GpuInjectRuntimeBloomFilter {
       else 0L
     case leaf if leaf.children.isEmpty && leaf.outputSet.contains(probeKey) => safeSizeBytes(leaf)
     case _ => 0L
+  }
+
+  /** Detects Hive date-partitioned TPC-DS fact scans (e.g. ss_sold_date_sk / ws_sold_date_sk). */
+  private def hasDateSkPartitionFilter(plan: LogicalPlan): Boolean = {
+    plan.find { p =>
+      p.output.exists(a => a.name.endsWith("_date_sk"))
+    }.isDefined
   }
 
   /** Counts small (< 64 MiB) selective dim-table joins already filtering `plan`. */

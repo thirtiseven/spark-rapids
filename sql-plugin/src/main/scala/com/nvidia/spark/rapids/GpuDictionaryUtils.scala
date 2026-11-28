@@ -246,6 +246,8 @@ object GpuAstJitProgramPool {
   private val MAX_KEYS = 4096
   private val programs = new ConcurrentHashMap[PoolKey, AstJitProgram]()
 
+  def contains(key: PoolKey): Boolean = programs.containsKey(key)
+
   def clear(): Unit = {
     val it = programs.values().iterator()
     while (it.hasNext) {

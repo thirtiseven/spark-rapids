@@ -540,6 +540,20 @@ class RapidsDriverPlugin extends DriverPlugin with Logging {
     RapidsPluginUtils.logPluginMode(conf)
     GpuCoreDumpHandler.driverInit(sc, conf)
     ProfilerOnDriver.init(sc, conf)
+    // Cut #1: Pre-warm StageIR in-memory LTOIR helpers + nvJitLink runtime on Driver asynchronously!
+    if (sparkConf.getBoolean("spark.rapids.sql.lenc.fusedAggEnabled", false)) {
+      val drvWarmup = new Thread(new Runnable {
+        override def run(): Unit = {
+          try {
+            com.nvidia.spark.rapids.jni.WholeStageNative.warmupLtoHelpers()
+          } catch {
+            case _: Throwable =>
+          }
+        }
+      }, "rapids-driver-ltoir-warmup")
+      drvWarmup.setDaemon(true)
+      drvWarmup.start()
+    }
 
     // Initialize ShuffleCleanupManager and listener for MULTITHREADED mode when:
     // 1. skipMerge is enabled

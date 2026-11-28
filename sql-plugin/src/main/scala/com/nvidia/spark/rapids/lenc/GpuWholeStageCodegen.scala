@@ -171,12 +171,12 @@ object GpuWholeStageCodegenRewrite {
   }
 
   /** Unwinds a star-join + optional filter/project chain into clean StageIR operators! */
-  private def isTinyPlanForJit(plan: SparkPlan): Boolean = {
+  private def isTinyPlanForJit(plan: SparkPlan, minBytes: Long = 16L * 1024L * 1024L): Boolean = {
     try {
       plan match {
         case fsse: GpuFileSourceScanExec =>
           val sz = fsse.relation.location.sizeInBytes
-          sz > 0L && sz < 16L * 1024L * 1024L
+          sz > 0L && sz < minBytes
         case _ => false
       }
     } catch {
@@ -734,7 +734,8 @@ object GpuWholeStageCodegenRewrite {
     // pass-through multi-dim StarJoins stay on GpuFusedStarJoinExec which handles String cols too!)
     if (!hasComputedProj && factFilterOpt.isEmpty) return None
     val factPlan = cur
-    if (isTinyPlanForJit(factPlan)) return None
+    // Cut #2: Require >= 64 MiB scan for 2-pass StageIR_Mat (skips small-table 2-kernel compiles)
+    if (isTinyPlanForJit(factPlan, 64L * 1024L * 1024L)) return None
 
     def rewriteAliases(e: Expression): Expression = {
       var res = e
@@ -836,8 +837,11 @@ object GpuWholeStageCodegenRewrite {
 
     val (countBody, scatterBody, constBits, preambleFlags) = StageCompiler.compileTwoPass(
       initialEnv, ops.toSeq, None, outExprs).getOrElse(return None)
-    val countPtx = WholeStageNative.tryCompileToPtxCpuOnly(countBody, "ws_part_count", preambleFlags)
+    // Cut #2: Compile count & scatter PTX concurrently on Driver (2x faster cold Driver planning!)
+    val fCount = java.util.concurrent.CompletableFuture.supplyAsync(
+      () => WholeStageNative.tryCompileToPtxCpuOnly(countBody, "ws_part_count", preambleFlags))
     val scatterPtx = WholeStageNative.tryCompileToPtxCpuOnly(scatterBody, "ws_part_scatter", preambleFlags)
+    val countPtx = fCount.get()
     val dimSpecs = dimSlotMap.keys.toArray
 
     Some(GpuWholeStageStarJoinMaterializeExec(

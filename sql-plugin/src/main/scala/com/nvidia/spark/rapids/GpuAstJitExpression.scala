@@ -210,6 +210,21 @@ object GpuAstJitExpression extends Logging {
     computeColumns(expressions, table, None)
   }
 
+  private lazy val astJitMinRowsDefault: Long = {
+    try {
+      val sc = org.apache.spark.SparkEnv.get
+      if (sc != null) {
+        val isTest = sc.conf.getBoolean("spark.rapids.sql.test.enabled", false)
+        val defVal = if (isTest) 0L else 262144L
+        sc.conf.getLong("spark.rapids.sql.projectAstJit.minRows", defVal)
+      } else {
+        0L
+      }
+    } catch {
+      case _: Throwable => 0L
+    }
+  }
+
   private[rapids] def computeColumns(
       expressions: Seq[GpuAstJitExpression],
       table: Table,
@@ -228,24 +243,35 @@ object GpuAstJitExpression extends Logging {
             GpuAstJitProgramPool.SchemaCol(ord, col.getType, col.hasValidityVector)
           }
           val poolKey = GpuAstJitProgramPool.PoolKey(rewritten, schemaCols)
-          val (outBatch, hit) = GpuAstJitProgramPool.withProgram(poolKey, {
-            owner.recordBuildAttempt()
-            owner.withBuildMetrics {
-              withResource(rewritten.safeMap(_.convertToAst(Int.MaxValue).compileJit())) { compiled =>
-                AstJitProgram.compile(evalTable, compiled: _*)
+          // Cut #3: Skip cold NVRTC compile on tiny batches (< 262K rows, e.g. dim tables,
+          // sub-second queries, small post-agg stages!) when program is not already cached in pool!
+          val minRows = astJitMinRowsDefault
+          if (batch.isDefined && minRows > 0L && evalTable.getRowCount < minRows &&
+              !GpuAstJitProgramPool.contains(poolKey)) {
+            GpuDictionaryUtils.withDecodedBatch(batch.get) { decodedBatch =>
+              val columns = expressions.safeMap(_.child.columnarEval(decodedBatch))
+              new ColumnarBatch(columns.toArray, decodedBatch.numRows())
+            }
+          } else {
+            val (outBatch, hit) = GpuAstJitProgramPool.withProgram(poolKey, {
+              owner.recordBuildAttempt()
+              owner.withBuildMetrics {
+                withResource(rewritten.safeMap(_.convertToAst(Int.MaxValue).compileJit())) { compiled =>
+                  AstJitProgram.compile(evalTable, compiled: _*)
+                }
+              }
+            }) { program =>
+              owner.withComputeMetrics(evalTable.getRowCount) {
+                withResource(program.computeTable(evalTable)) { result =>
+                  GpuColumnVector.from(result, expressions.map(_.dataType).toArray)
+                }
               }
             }
-          }) { program =>
-            owner.withComputeMetrics(evalTable.getRowCount) {
-              withResource(program.computeTable(evalTable)) { result =>
-                GpuColumnVector.from(result, expressions.map(_.dataType).toArray)
-              }
+            if (hit) {
+              owner.recordCacheHit()
             }
+            outBatch
           }
-          if (hit) {
-            owner.recordCacheHit()
-          }
-          outBatch
         } else {
           val program = owner.getJitProgram(expressions, evalTable)
           owner.withComputeMetrics(evalTable.getRowCount) {

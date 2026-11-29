@@ -83,8 +83,17 @@ object GpuWholeStageCodegenRewrite {
     case _ => false
   }
 
+  private def isShuffleOutputNode(p: SparkPlan): Boolean = p match {
+    case _: GpuShuffleExchangeExecBase |
+         _: org.apache.spark.sql.rapids.execution.GpuCustomShuffleReaderExec |
+         _: org.apache.spark.sql.execution.adaptive.ShuffleQueryStageExec => true
+    case _ => false
+  }
+
   private def peelCoalesce(p: SparkPlan): SparkPlan = p match {
-    case c: GpuCoalesceBatches => peelCoalesce(c.child)
+    // Never peel GpuCoalesceBatches sitting directly above a GPU Shuffle (required to decompress
+    // GpuCompressedColumnVector batches under UCX / GPU Shuffle!)
+    case c: GpuCoalesceBatches if !isShuffleOutputNode(c.child) => peelCoalesce(c.child)
     case other => other
   }
 

@@ -328,7 +328,7 @@ object GpuAstJitProgramPool {
     if (programs.size() >= MAX_KEYS || programs.containsKey(key)) return
     if (!inFlightPrewarm.add(key)) return
     val typesSnap = allColDTypes.clone()
-    val nullableByOrd = key.schemaCols.map(sc => sc.ordinal -> sc.hasNulls).toMap
+    val nullableByOrd = key.schema.map(sc => sc.ordinal -> sc.nullable).toMap
     prewarmExec.execute(new Runnable {
       override def run(): Unit = {
         try {
@@ -353,8 +353,8 @@ object GpuAstJitProgramPool {
                 }
                 i += 1
               }
-              if (schemaOk && key.schemaCols.forall(sc =>
-                  colsBuf(sc.ordinal).hasValidityVector == sc.hasNulls)) {
+              if (schemaOk && key.schema.forall(sc =>
+                  colsBuf(sc.ordinal).hasValidityVector == sc.nullable)) {
                 Arm.withResource(new Table(colsBuf: _*)) { dummyTbl =>
                   Arm.withResource(rewritten.safeMap(_.convertToAst(Int.MaxValue).compileJit())) { compiled =>
                     val prog = AstJitProgram.compile(dummyTbl, compiled: _*)

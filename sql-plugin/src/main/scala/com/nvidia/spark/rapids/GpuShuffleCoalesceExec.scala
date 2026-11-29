@@ -404,8 +404,10 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
           alignedSize = (alignedSize + skt.header.getTotalDataLen + 7L) & ~7L
         }
         hostOffArr(spillables.length) = alignedSize
-        withResource(withRetryNoSplit(
-            HostMemoryBuffer.allocate(math.max(alignedSize, 8L), false))) { dataHost =>
+        val dataHostAlloc = withRetryNoSplit[HostMemoryBuffer] {
+          HostMemoryBuffer.allocate(math.max(alignedSize, 8L), false)
+        }
+        withResource(dataHostAlloc) { dataHost =>
           spillables.zipWithIndex.foreach { case (skt, i) =>
             if (skt.header.getTotalDataLen > 0) {
               skt.materializeInto(dataHost, hostOffArr(i))

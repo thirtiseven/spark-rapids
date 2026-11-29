@@ -214,7 +214,9 @@ class GpuPreExpandAggRule(spark: SparkSession) extends Rule[LogicalPlan] {
                     idx += 1
                   case None => allSupported = false
                 }
-              case Average(ch, _) if ch.dataType == LongType || ch.dataType == IntegerType || ch.dataType == DoubleType =>
+              case avg: Average
+                  if avg.child.dataType == LongType || avg.child.dataType == IntegerType || avg.child.dataType == DoubleType =>
+                val ch = avg.child
                 mapToChild(ch) match {
                   case Some(childCh) =>
                     val asDbl = if (childCh.dataType == DoubleType) childCh else Cast(childCh, DoubleType)

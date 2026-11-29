@@ -864,47 +864,86 @@ class GpuCompressionAwareCoalesceIterator(
   private[this] var codec: TableCompressionCodec = _
 
   private def concatBatches(batches: Array[SpillableColumnarBatch]): ColumnarBatch = {
+    var fusedLshfResult: ColumnarBatch = null
     val toConcat = closeOnExcept(batches.safeMap(_.getColumnarBatch())) { wip =>
       val compressedBatchIndices = wip.zipWithIndex.filter { pair =>
         GpuCompressedColumnVector.isBatchCompressed(pair._1)
       }.map(_._2)
       if (compressedBatchIndices.nonEmpty) {
-        val compressedVecs = compressedBatchIndices.map { batchIndex =>
-          wip(batchIndex).column(0).asInstanceOf[GpuCompressedColumnVector]
+        val lshfIndices = compressedBatchIndices.filter { idx =>
+          MetaUtils.isLshfCompressed(wip(idx).column(0).asInstanceOf[GpuCompressedColumnVector])
         }
-        if (codec == null) {
-          val descr = compressedVecs.head.getTableMeta.bufferMeta.codecBufferDescrs(0)
-          codec = TableCompressionCodec.getCodec(descr.codec, codecConfigs)
-        }
-        withResource(codec.createBatchDecompressor(maxDecompressBatchMemory,
-          Cuda.DEFAULT_STREAM)) { decompressor =>
-          compressedVecs.foreach { cv =>
-            val buffer = cv.getTableBuffer
-            val bufferMeta = cv.getTableMeta.bufferMeta
-            // don't currently support switching codecs when partitioning
-            buffer.incRefCount()
-            decompressor.addBufferToDecompress(buffer, bufferMeta)
+        // Fast path: ALL batches in wip are LSHF-compressed -> fused 1-pass GPU decode + concat!
+        if (lshfIndices.length == wip.length) {
+          val devBufs = wip.map(_.column(0).asInstanceOf[GpuCompressedColumnVector].getTableBuffer)
+          val dTypes = sparkTypes.map(GpuColumnVector.getNonNestedRapidsType)
+          val decodedTbl = com.nvidia.spark.rapids.jni.LencNative.decodeLshfDeviceBuffers(devBufs, dTypes)
+          fusedLshfResult = withResource(decodedTbl) { t =>
+            GpuColumnVector.from(t, sparkTypes)
           }
-          withResource(decompressor.finishAsync()) { outputBuffers =>
-            outputBuffers.zipWithIndex.foreach { case (outputBuffer, outputIndex) =>
-              val cv = compressedVecs(outputIndex)
-              val batchIndex = compressedBatchIndices(outputIndex)
+          wip.safeClose()
+          Array.empty[ColumnarBatch]
+        } else {
+          // Mixed path: decode any LSHF batches in place before regular decompression & concat
+          if (lshfIndices.nonEmpty) {
+            val dTypes = sparkTypes.map(GpuColumnVector.getNonNestedRapidsType)
+            lshfIndices.foreach { batchIndex =>
               val compressedBatch = wip(batchIndex)
-              withResource(compressedBatch) { _ =>
-                // the decompressed batch should get a new meta without codec information
-                // so that future materializations of the batch don't get confused and attempt
-                // to use GpuCompressedColumnVector instead of GpuPackedTableColumn
-                wip(batchIndex) =
-                  MetaUtils.getBatchFromMeta(
-                    outputBuffer, MetaUtils.dropCodecs(cv.getTableMeta), sparkTypes)
+              val cv = compressedBatch.column(0).asInstanceOf[GpuCompressedColumnVector]
+              wip(batchIndex) = withResource(compressedBatch) { _ =>
+                withResource(com.nvidia.spark.rapids.jni.LencNative.decodeLshfDeviceBuffers(
+                  Array(cv.getTableBuffer), dTypes)) { t =>
+                  GpuColumnVector.from(t, sparkTypes)
+                }
               }
             }
           }
+          val remainingCompressed = compressedBatchIndices.filterNot(lshfIndices.contains)
+          if (remainingCompressed.nonEmpty) {
+            val compressedVecs = remainingCompressed.map { batchIndex =>
+              wip(batchIndex).column(0).asInstanceOf[GpuCompressedColumnVector]
+            }
+            if (codec == null) {
+              val descr = compressedVecs.head.getTableMeta.bufferMeta.codecBufferDescrs(0)
+              codec = TableCompressionCodec.getCodec(descr.codec, codecConfigs)
+            }
+            withResource(codec.createBatchDecompressor(maxDecompressBatchMemory,
+              Cuda.DEFAULT_STREAM)) { decompressor =>
+              compressedVecs.foreach { cv =>
+                val buffer = cv.getTableBuffer
+                val bufferMeta = cv.getTableMeta.bufferMeta
+                // don't currently support switching codecs when partitioning
+                buffer.incRefCount()
+                decompressor.addBufferToDecompress(buffer, bufferMeta)
+              }
+              withResource(decompressor.finishAsync()) { outputBuffers =>
+                outputBuffers.zipWithIndex.foreach { case (outputBuffer, outputIndex) =>
+                  val cv = compressedVecs(outputIndex)
+                  val batchIndex = remainingCompressed(outputIndex)
+                  val compressedBatch = wip(batchIndex)
+                  withResource(compressedBatch) { _ =>
+                    // the decompressed batch should get a new meta without codec information
+                    // so that future materializations of the batch don't get confused and attempt
+                    // to use GpuCompressedColumnVector instead of GpuPackedTableColumn
+                    wip(batchIndex) =
+                      MetaUtils.getBatchFromMeta(
+                        outputBuffer, MetaUtils.dropCodecs(cv.getTableMeta), sparkTypes)
+                  }
+                }
+              }
+            }
+          }
+          wip
         }
+      } else {
+        wip
       }
-      wip
     }
-    ConcatAndConsumeAll.buildNonEmptyBatchFromTypes(toConcat, sparkTypes)
+    if (fusedLshfResult != null) {
+      fusedLshfResult
+    } else {
+      ConcatAndConsumeAll.buildNonEmptyBatchFromTypes(toConcat, sparkTypes)
+    }
   }
 
   override def concatAllAndPutOnGPU(): ColumnarBatch = {
@@ -1003,7 +1042,7 @@ case class GpuCoalesceBatches(child: SparkPlan, goal: CoalesceGoal)
             numInputRows, numInputBatches, numOutputRows, numOutputBatches,
             concatTime, opTime, allMetrics)
           batches.mapPartitions { iter =>
-            f(iter)
+            f(iter.map(MetaUtils.maybeDecodeLshfBatch(_, dataTypes)))
           }
       }
     }

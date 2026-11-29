@@ -36,6 +36,58 @@ object MetaUtils {
   // field if originally set to the default value as specified in the 
   // FlatBuffer (0 by default).
   val TableIdDefaultValue: Int = -1
+  val LSHF_CODEC_ID: Byte = 3.toByte
+  private val EMPTY_PACKED_META: ByteBuffer = ByteBuffer.allocateDirect(0)
+
+  def isLshfCompressed(cv: GpuCompressedColumnVector): Boolean = {
+    val bm = cv.getTableMeta.bufferMeta
+    bm != null && bm.codecBufferDescrsLength > 0 && bm.codecBufferDescrs(0).codec == LSHF_CODEC_ID
+  }
+
+  def buildLshfTableMeta(
+      compressedSize: Long,
+      uncompressedSize: Long,
+      rowCount: Long): TableMeta = {
+    val fbb = new FlatBufferBuilder(256)
+    val uncomp = math.max(uncompressedSize, compressedSize)
+    val codecDescrOffset = CodecBufferDescriptor.createCodecBufferDescriptor(
+      fbb,
+      LSHF_CODEC_ID,
+      0L,
+      compressedSize,
+      0L,
+      uncomp)
+    val codecDescrArrayOffset =
+      BufferMeta.createCodecBufferDescrsVector(fbb, Array(codecDescrOffset))
+    BufferMeta.startBufferMeta(fbb)
+    BufferMeta.addId(fbb, TableIdDefaultValue)
+    BufferMeta.addSize(fbb, compressedSize)
+    BufferMeta.addUncompressedSize(fbb, uncomp)
+    BufferMeta.addCodecBufferDescrs(fbb, codecDescrArrayOffset)
+    val bufferMetaOffset = Some(BufferMeta.endBufferMeta(fbb))
+    buildTableMeta(fbb, bufferMetaOffset, EMPTY_PACKED_META.duplicate(), rowCount)
+  }
+
+  def maybeDecodeLshfBatch(
+      batch: ColumnarBatch,
+      sparkTypes: Array[DataType]): ColumnarBatch = {
+    if (GpuCompressedColumnVector.isBatchCompressed(batch)) {
+      val cv = batch.column(0).asInstanceOf[GpuCompressedColumnVector]
+      if (isLshfCompressed(cv)) {
+        val dTypes = sparkTypes.map(GpuColumnVector.getNonNestedRapidsType)
+        withResource(batch) { _ =>
+          withResource(com.nvidia.spark.rapids.jni.LencNative.decodeLshfDeviceBuffers(
+            Array(cv.getTableBuffer), dTypes)) { tbl =>
+            GpuColumnVector.from(tbl, sparkTypes)
+          }
+        }
+      } else {
+        batch
+      }
+    } else {
+      batch
+    }
+  }
 
   /**
    * Build a TableMeta message from a Table in contiguous memory

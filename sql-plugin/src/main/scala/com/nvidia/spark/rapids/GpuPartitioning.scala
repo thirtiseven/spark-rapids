@@ -73,21 +73,82 @@ trait GpuPartitioning extends Partitioning {
     val batches = if (numRows > 0) {
       val parts = partitionIndexes.slice(1, partitionIndexes.length)
       closeOnExcept(new ArrayBuffer[ColumnarBatch](numPartitions)) { splits =>
-        val contiguousTables = withResource(partitionColumns) { _ =>
-          withResource(new Table(partitionColumns.map(_.getBase).toArray: _*)) { table =>
-            table.contiguousSplit(parts: _*)
+        // LSHF over UCX: when lenc.shuffleEnabled=true and no other shuffle codec is forced,
+        // encode directly from partitionColumns via LencNative.splitAndEncodeShuffleToDevice
+        // (SKIPPING uncompressed contiguousSplit completely!) and wrap as GpuCompressedColumnVector
+        // with CodecType.LSHF so UCX cuda_ipc / RDMA & SpillFramework carry compressed GPU buffers!
+        val useLshfUcx = GpuShuffleEnv.rapidsShuffleCodec.isEmpty &&
+          org.apache.spark.sql.internal.SQLConf.get
+            .getConfString("spark.rapids.sql.lenc.shuffleEnabled", "false").toBoolean &&
+          partitionColumns.forall { col =>
+            val dt = col.getBase.getType
+            !dt.isNestedType && dt.getTypeId != ai.rapids.cudf.DType.DTypeEnum.DECIMAL128
+          }
+        if (useLshfUcx) {
+          val numCols = partitionColumns.length
+          val kudoHdr = 28L + ((numCols + 7) / 8).toLong
+          val totalInputBytes = GpuColumnVector.getTotalDeviceMemoryUsed(partitionColumns)
+          val dmbs = withResource(partitionColumns) { _ =>
+            withResource(new Table(partitionColumns.map(_.getBase).toArray: _*)) { table =>
+              withRetryNoSplit {
+                com.nvidia.spark.rapids.jni.LencNative.splitAndEncodeShuffleToDevice(table, parts: _*)
+              }
+            }
+          }
+          withResource(dmbs) { bufs =>
+            val dData = bufs(0)
+            val dOffs = bufs(1)
+            val nParts = parts.length + 1
+            val hOffs = new Array[Long](nParts + 1)
+            withResource(HostMemoryBuffer.allocate(dOffs.getLength)) { hOffBuf =>
+              hOffBuf.copyFromDeviceBuffer(dOffs)
+              var i = 0
+              while (i <= nParts) {
+                hOffs(i) = hOffBuf.getLong(i.toLong * 8L)
+                i += 1
+              }
+            }
+            var p = 0
+            while (p < nParts) {
+              val rowStart = if (p == 0) 0 else parts(p - 1)
+              val rowEnd = if (p + 1 < nParts) parts(p) else numRows
+              val pRows = rowEnd - rowStart
+              val pOff = hOffs(p)
+              val pLen = hOffs(p + 1) - pOff
+              // Strip the KudoTableHeader prefix (28 + ceil(ncols/8) bytes) so the UCX buffer
+              // begins directly at LshfHeader ("LSHF" magic) with exact relative payload offsets!
+              val lshfOff = pOff + kudoHdr
+              val lshfLen = pLen - kudoHdr
+              if (pRows > 0 && lshfLen > 0L) {
+                val estUncomp = math.max(lshfLen, (totalInputBytes.toDouble * pRows / numRows).toLong)
+                val meta = MetaUtils.buildLshfTableMeta(lshfLen, estUncomp, pRows.toLong)
+                withResource(DeviceMemoryBuffer.allocate(lshfLen)) { partBuf =>
+                  partBuf.copyFromDeviceBufferAsync(0L, dData, lshfOff, lshfLen, Cuda.DEFAULT_STREAM)
+                  splits.append(GpuCompressedColumnVector.from(partBuf, meta))
+                }
+              } else {
+                splits.append(null)
+              }
+              p += 1
+            }
+          }
+        } else {
+          val contiguousTables = withResource(partitionColumns) { _ =>
+            withResource(new Table(partitionColumns.map(_.getBase).toArray: _*)) { table =>
+              table.contiguousSplit(parts: _*)
+            }
+          }
+          GpuShuffleEnv.rapidsShuffleCodec match {
+            case Some(codec) =>
+              compressSplits(splits, codec, contiguousTables)
+            case None =>
+              // GpuPackedTableColumn takes ownership of the contiguous tables
+              closeOnExcept(contiguousTables) { cts =>
+                cts.foreach { ct => splits.append(GpuPackedTableColumn.from(ct)) }
+              }
           }
         }
-        GpuShuffleEnv.rapidsShuffleCodec match {
-          case Some(codec) =>
-            compressSplits(splits, codec, contiguousTables)
-          case None =>
-            // GpuPackedTableColumn takes ownership of the contiguous tables
-            closeOnExcept(contiguousTables) { cts =>
-              cts.foreach { ct => splits.append(GpuPackedTableColumn.from(ct)) }
-            }
-        }
-        // synchronize our stream to ensure we have caught up with contiguous split
+        // synchronize our stream to ensure we have caught up with contiguous split / LSHF encode
         // as downstream consumers (RapidsShuffleManager) will add hundreds of buffers
         // to the spill framework, this makes it so here we synchronize once.
         Cuda.DEFAULT_STREAM.sync()
@@ -293,9 +354,10 @@ trait GpuPartitioning extends Partitioning {
 
   def sliceInternalGpuOrCpuAndClose(numRows: Int, partitionIndexes: Array[Int],
       partitionColumns: Array[GpuColumnVector]): Array[(ColumnarBatch, Int)] = {
-    // Item 2: When LencGpuShuffle is active on the GPU slicing path, pass DICTIONARY32 straight
-    // into lenc_shuffle.cu (zero decode + zero re-encode!) unless another unsupported type forces Kudo.
-    val lencHandlesDict32 = usesKudoGPUSlicing && partitionColumns.nonEmpty &&
+    // Item 2: When LencGpuShuffle is active on GPU slicing (Kudo OR UCX!), pass DICTIONARY32
+    // straight into lenc_shuffle.cu (zero decode + zero re-encode!) unless an unsupported type forces fallback.
+    val lencHandlesDict32 = (usesKudoGPUSlicing || (usesGPUShuffle && GpuShuffleEnv.rapidsShuffleCodec.isEmpty)) &&
+      partitionColumns.nonEmpty &&
       org.apache.spark.sql.internal.SQLConf.get
         .getConfString("spark.rapids.sql.lenc.shuffleEnabled", "false").toBoolean &&
       partitionColumns.forall { col =>

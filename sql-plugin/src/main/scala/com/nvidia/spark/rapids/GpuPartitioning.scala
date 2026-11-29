@@ -81,8 +81,7 @@ trait GpuPartitioning extends Partitioning {
           org.apache.spark.sql.internal.SQLConf.get
             .getConfString("spark.rapids.sql.lenc.shuffleEnabled", "false").toBoolean &&
           partitionColumns.forall { col =>
-            val dt = col.getBase.getType
-            !dt.isNestedType && dt.getTypeId != ai.rapids.cudf.DType.DTypeEnum.DECIMAL128
+            !col.getBase.getType.isNestedType
           }
         if (useLshfUcx) {
           val numCols = partitionColumns.length
@@ -267,8 +266,7 @@ trait GpuPartitioning extends Partitioning {
     var i = 0
     val nc = table.getNumberOfColumns
     while (i < nc) {
-      val dt = table.getColumn(i).getType
-      if (dt.isNestedType || dt.getTypeId == ai.rapids.cudf.DType.DTypeEnum.DECIMAL128) {
+      if (table.getColumn(i).getType.isNestedType) {
         return false
       }
       i += 1
@@ -361,8 +359,7 @@ trait GpuPartitioning extends Partitioning {
       org.apache.spark.sql.internal.SQLConf.get
         .getConfString("spark.rapids.sql.lenc.shuffleEnabled", "false").toBoolean &&
       partitionColumns.forall { col =>
-        val dt = col.getBase.getType
-        !dt.isNestedType && dt.getTypeId != ai.rapids.cudf.DType.DTypeEnum.DECIMAL128
+        !col.getBase.getType.isNestedType
       }
     val decodedCols = if (!lencHandlesDict32 && partitionColumns.exists(
         _.getBase.getType == ai.rapids.cudf.DType.DICTIONARY32)) {

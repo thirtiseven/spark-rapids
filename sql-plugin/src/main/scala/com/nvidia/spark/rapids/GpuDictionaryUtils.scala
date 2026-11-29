@@ -293,9 +293,33 @@ object GpuAstJitProgramPool {
 
   def contains(key: PoolKey): Boolean = programs.containsKey(key)
 
+  private def makeNonNullDummy1Row(dt: DType): Option[ColumnVector] = {
+    val scalarOpt: Option[ai.rapids.cudf.Scalar] = dt.getTypeId match {
+      case DType.DTypeEnum.BOOL8 => Some(ai.rapids.cudf.Scalar.fromBool(false))
+      case DType.DTypeEnum.INT8 => Some(ai.rapids.cudf.Scalar.fromByte(0.toByte))
+      case DType.DTypeEnum.INT16 => Some(ai.rapids.cudf.Scalar.fromShort(0.toShort))
+      case DType.DTypeEnum.INT32 => Some(ai.rapids.cudf.Scalar.fromInt(0))
+      case DType.DTypeEnum.INT64 => Some(ai.rapids.cudf.Scalar.fromLong(0L))
+      case DType.DTypeEnum.FLOAT32 => Some(ai.rapids.cudf.Scalar.fromFloat(0.0f))
+      case DType.DTypeEnum.FLOAT64 => Some(ai.rapids.cudf.Scalar.fromDouble(0.0d))
+      case DType.DTypeEnum.TIMESTAMP_DAYS => Some(ai.rapids.cudf.Scalar.timestampDaysFromInt(0))
+      case DType.DTypeEnum.TIMESTAMP_MICROSECONDS =>
+        Some(ai.rapids.cudf.Scalar.timestampFromLong(DType.TIMESTAMP_MICROSECONDS, 0L))
+      case DType.DTypeEnum.DECIMAL32 => Some(ai.rapids.cudf.Scalar.fromDecimal(dt.getScale, 0))
+      case DType.DTypeEnum.DECIMAL64 => Some(ai.rapids.cudf.Scalar.fromDecimal(dt.getScale, 0L))
+      case DType.DTypeEnum.DECIMAL128 =>
+        Some(ai.rapids.cudf.Scalar.fromDecimal(java.math.BigDecimal.ZERO.setScale(-dt.getScale)))
+      case DType.DTypeEnum.STRING => Some(ai.rapids.cudf.Scalar.fromString(""))
+      case _ => None
+    }
+    scalarOpt.map(s => Arm.withResource(s)(ColumnVector.fromScalar(_, 1)))
+  }
+
   /**
    * Asynchronously compiles `key` in a background daemon thread so Cold run #1 avoids blocking
    * on NVRTC while Warm run #2 hits the compiled AstJitProgram in `programs` (zero Warm loss!).
+   * Uses 1-row dummy columns whose validity-vector presence matches `key.schemaCols` exactly so
+   * `transform_program::run` never hits an input-nullability schema mismatch.
    */
   def prewarmAsync(
       key: PoolKey,
@@ -304,25 +328,44 @@ object GpuAstJitProgramPool {
     if (programs.size() >= MAX_KEYS || programs.containsKey(key)) return
     if (!inFlightPrewarm.add(key)) return
     val typesSnap = allColDTypes.clone()
+    val nullableByOrd = key.schemaCols.map(sc => sc.ordinal -> sc.hasNulls).toMap
     prewarmExec.execute(new Runnable {
       override def run(): Unit = {
         try {
           if (!programs.containsKey(key) && programs.size() < MAX_KEYS) {
             GpuDeviceManager.getDeviceId().foreach(ai.rapids.cudf.Cuda.setDevice)
-            val cols = typesSnap.toSeq.safeMap { dt =>
-              Arm.withResource(ai.rapids.cudf.Scalar.fromNull(dt))(s => ColumnVector.fromScalar(s, 0))
-            }
+            val colsBuf = new scala.collection.mutable.ArrayBuffer[ColumnVector](typesSnap.length)
+            var schemaOk = true
             try {
-              Arm.withResource(new Table(cols: _*)) { emptyTbl =>
-                Arm.withResource(rewritten.safeMap(_.convertToAst(Int.MaxValue).compileJit())) { compiled =>
-                  val prog = AstJitProgram.compile(emptyTbl, compiled: _*)
-                  prog.noWarnLeakExpected()
-                  val prev = programs.putIfAbsent(key, prog)
-                  if (prev != null) prog.close()
+              var i = 0
+              while (i < typesSnap.length && schemaOk) {
+                val dt = typesSnap(i)
+                val wantNullable = nullableByOrd.getOrElse(i, true)
+                val cvOpt = if (wantNullable) {
+                  Some(Arm.withResource(ai.rapids.cudf.Scalar.fromNull(dt))(
+                    ColumnVector.fromScalar(_, 1)))
+                } else {
+                  makeNonNullDummy1Row(dt)
+                }
+                cvOpt match {
+                  case Some(cv) => colsBuf += cv
+                  case None => schemaOk = false
+                }
+                i += 1
+              }
+              if (schemaOk && key.schemaCols.forall(sc =>
+                  colsBuf(sc.ordinal).hasValidityVector == sc.hasNulls)) {
+                Arm.withResource(new Table(colsBuf: _*)) { dummyTbl =>
+                  Arm.withResource(rewritten.safeMap(_.convertToAst(Int.MaxValue).compileJit())) { compiled =>
+                    val prog = AstJitProgram.compile(dummyTbl, compiled: _*)
+                    prog.noWarnLeakExpected()
+                    val prev = programs.putIfAbsent(key, prog)
+                    if (prev != null) prog.close()
+                  }
                 }
               }
             } finally {
-              cols.safeClose()
+              colsBuf.safeClose()
             }
           }
         } catch {

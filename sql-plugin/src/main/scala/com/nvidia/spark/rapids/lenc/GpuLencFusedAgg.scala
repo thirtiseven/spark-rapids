@@ -1561,8 +1561,12 @@ object GpuLencFusedAgg {
       hasBranch
     }
     val hasBranchTerm = rawTerms.exists(t => t.inputExpr.exists(hasConditionalBranch))
-    val admitMode2 = (isLeafScan && rawTerms.length >= 4) ||
-      (!isLeafScan && (rawTerms.length >= 3 || hasBranchTerm))
+    // Skip Mode 2 above GpuExpandExec: multi-DISTINCT shared-scan expansions (e.g. TPC-DS Q28
+    // 6-way COUNT(DISTINCT) with 7 mostly-NULL keys and 18 aggs) hit heavy atomic/group contention
+    // in GpuGenericHighCardJitAgg vs native GpuHashAggregate (57.7s -> 3.1s on SF3000).
+    val hasExpandBelow = afterProj.find(_.isInstanceOf[com.nvidia.spark.rapids.GpuExpandExec]).isDefined
+    val admitMode2 = !hasExpandBelow && ((isLeafScan && rawTerms.length >= 4) ||
+      (!isLeafScan && (rawTerms.length >= 3 || hasBranchTerm)))
     if (admitMode2) {
       val mode2Plan = afterProj
       val idToOrd = mode2Plan.output.zipWithIndex.map { case (a, i) => a.exprId -> i }.toMap

@@ -398,7 +398,7 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
       }
       val hasNonEmptyKudo = kudoFrames.exists(_.header.getTotalDataLen > 0)
 
-      def decodeLshfTable(frames: Array[SpillableKudoTable]): Table = {
+      def decodeLshfTable(frames: Array[SpillableKudoTable]): ai.rapids.cudf.Table = {
         val hostOffArr = new Array[Long](frames.length + 1)
         var alignedSize = 0L
         frames.zipWithIndex.foreach { case (skt, i) =>
@@ -424,7 +424,7 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
         }
       }
 
-      def decodeKudoTable(frames: Array[SpillableKudoTable]): Table = {
+      def decodeKudoTable(frames: Array[SpillableKudoTable]): ai.rapids.cudf.Table = {
         val dataBufSize = frames.foldLeft(0L) { (acc, skt) =>
           acc + skt.header.getTotalDataLen + skt.header.getSerializedSize
         }
@@ -467,7 +467,7 @@ class KudoGpuTableOperator(dataTypes: Array[DataType])
       } else {
         withResource(decodeLshfTable(lshfFrames)) { tLshf =>
           withResource(decodeKudoTable(kudoFrames)) { tKudo =>
-            withResource(Table.concatenate(tLshf, tKudo)) { combined =>
+            withResource(ai.rapids.cudf.Table.concatenate(tLshf, tKudo)) { combined =>
               GpuColumnVector.from(combined, dataTypes)
             }
           }

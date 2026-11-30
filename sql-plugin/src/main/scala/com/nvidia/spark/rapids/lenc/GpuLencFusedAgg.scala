@@ -1573,28 +1573,47 @@ object GpuLencFusedAgg {
     val hasExpandBelow = afterProj.find(_.isInstanceOf[com.nvidia.spark.rapids.GpuExpandExec]).isDefined
     val admitMode2 = !hasExpandBelow && ((isLeafScan && rawTerms.length >= 4) ||
       (!isLeafScan && (rawTerms.length >= 3 || hasBranchTerm)))
+    def resolveJitReducePtx(cudaSrc: String, kname: String): Option[Array[Byte]] = {
+      val mode = com.nvidia.spark.rapids.GpuDictionaryUtils.jitMode()
+      if (mode == "off") {
+        None
+      } else if (mode == "auto") {
+        val cached = LencNative.getCachedJitReducePtx(cudaSrc, kname)
+        if (cached != null) {
+          Some(cached)
+        } else {
+          LencNative.prewarmJitReducePtxAsync(cudaSrc, kname)
+          None
+        }
+      } else {
+        Option(LencNative.tryCompileJitReduceToPtxCpuOnly(cudaSrc, kname))
+      }
+    }
+
     if (admitMode2) {
       val mode2Plan = afterProj
       val idToOrd = mode2Plan.output.zipWithIndex.map { case (a, i) => a.exprId -> i }.toMap
       val groupOrds = groupAttrs.map(a => idToOrd.getOrElse(a.exprId, return None)).toArray
       bindAndRewriteDicts(None, rawTerms, mode2Plan.output, Seq.empty).flatMap {
         case (valOrds, _, boundTerms, dictLits) =>
-          GenericJitReduceCodegen.generateHighCardKernel(None, boundTerms).map {
+          GenericJitReduceCodegen.generateHighCardKernel(None, boundTerms).flatMap {
             case (cudaSrc, kname) =>
-              val aggKinds = boundTerms.map(_.kind).toArray
-              val hasVortexScan = mode2Plan.find {
-                case fsse: org.apache.spark.sql.rapids.GpuFileSourceScanExec =>
-                  fsse.relation.fileFormat.isInstanceOf[com.nvidia.spark.rapids.vortex.GpuReadVortexFileFormat]
-                case _ => false
-              }.isDefined
-              val hcInput: SparkPlan = if (hasVortexScan) {
-                GpuCoalesceBatches(mode2Plan, TargetSize(512L * 1024L * 1024L))
-              } else {
-                mode2Plan
+              resolveJitReducePtx(cudaSrc, kname).map { ptx =>
+                val aggKinds = boundTerms.map(_.kind).toArray
+                val hasVortexScan = mode2Plan.find {
+                  case fsse: org.apache.spark.sql.rapids.GpuFileSourceScanExec =>
+                    fsse.relation.fileFormat.isInstanceOf[com.nvidia.spark.rapids.vortex.GpuReadVortexFileFormat]
+                  case _ => false
+                }.isDefined
+                val hcInput: SparkPlan = if (hasVortexScan) {
+                  GpuCoalesceBatches(mode2Plan, TargetSize(512L * 1024L * 1024L))
+                } else {
+                  mode2Plan
+                }
+                GpuGenericHighCardJitAggExec(
+                  outAttrs, hcInput, groupOrds, valOrds, dictLits, aggKinds, outBufToTerm,
+                  outBufModes, outTypes, cudaSrc, kname, ptx)
               }
-              GpuGenericHighCardJitAggExec(
-                outAttrs, hcInput, groupOrds, valOrds, dictLits, aggKinds, outBufToTerm,
-                outBufModes, outTypes, cudaSrc, kname)
           }
       }
     } else {
@@ -1618,34 +1637,48 @@ object GpuLencFusedAgg {
         val idToOrd = baseOutput.zipWithIndex.map { case (a, i) => a.exprId -> i }.toMap
         val ordToSlot = inputOrds.zipWithIndex.toMap
         val gkSlots = groupAttrs.map(a => ordToSlot(idToOrd(a.exprId))).toArray
-        GenericJitReduceCodegen.generateLowCardKernel(boundFilter, gkSlots, maxGroups, boundTerms).map {
+        GenericJitReduceCodegen.generateLowCardKernel(boundFilter, gkSlots, maxGroups, boundTerms).flatMap {
           case (cudaSrc, kname) =>
-            // Keep string group keys & literal-compared columns as zero-copy DICTIONARY32 directly
-            // from V1 GpuReadVortexFileFormat (eliminates redundant GPU dictionary::encode sorts on Q01!)
-            basePlan match {
-              case fsse: org.apache.spark.sql.rapids.GpuFileSourceScanExec =>
-                fsse.relation.fileFormat match {
-                  case vff: com.nvidia.spark.rapids.vortex.GpuReadVortexFileFormat =>
-                    val strCols = scala.collection.mutable.HashSet[String]()
-                    groupAttrs.foreach { a =>
-                      if (a.dataType == StringType) strCols += a.name
-                    }
-                    inputOrds.zipWithIndex.foreach { case (ord, slot) =>
-                      if (slot < dictLits.length && dictLits(slot).nonEmpty &&
-                          baseOutput(ord).dataType == StringType) {
-                        strCols += baseOutput(ord).name
-                      }
-                    }
-                    if (strCols.nonEmpty) vff.addDict32Cols(strCols.toSet)
-                  case _ =>
-                }
-              case _ =>
+            val mode = com.nvidia.spark.rapids.GpuDictionaryUtils.jitMode()
+            val ptxOpt: Option[Array[Byte]] = if (mode == "off") {
+              None
+            } else if (mode == "auto") {
+              val cached = LencNative.getCachedJitReducePtx(cudaSrc, kname)
+              if (cached != null) Some(cached)
+              else {
+                LencNative.prewarmJitReducePtxAsync(cudaSrc, kname)
+                None
+              }
+            } else {
+              Option(LencNative.tryCompileJitReduceToPtxCpuOnly(cudaSrc, kname))
             }
-            val aggKinds = boundTerms.map(_.kind).toArray
-            val ptx = LencNative.tryCompileJitReduceToPtxCpuOnly(cudaSrc, kname)
-            GpuGenericTableJitReduceExec(
-              outAttrs, basePlan, inputOrds, dictLits, gkSlots, maxGroups,
-              aggKinds, outBufToTerm, outBufModes, outTypes, cudaSrc, kname, ptx)
+            ptxOpt.map { ptx =>
+              // Keep string group keys & literal-compared columns as zero-copy DICTIONARY32 directly
+              // from V1 GpuReadVortexFileFormat (eliminates redundant GPU dictionary::encode sorts on Q01!)
+              basePlan match {
+                case fsse: org.apache.spark.sql.rapids.GpuFileSourceScanExec =>
+                  fsse.relation.fileFormat match {
+                    case vff: com.nvidia.spark.rapids.vortex.GpuReadVortexFileFormat =>
+                      val strCols = scala.collection.mutable.HashSet[String]()
+                      groupAttrs.foreach { a =>
+                        if (a.dataType == StringType) strCols += a.name
+                      }
+                      inputOrds.zipWithIndex.foreach { case (ord, slot) =>
+                        if (slot < dictLits.length && dictLits(slot).nonEmpty &&
+                            baseOutput(ord).dataType == StringType) {
+                          strCols += baseOutput(ord).name
+                        }
+                      }
+                      if (strCols.nonEmpty) vff.addDict32Cols(strCols.toSet)
+                    case _ =>
+                  }
+                case _ =>
+              }
+              val aggKinds = boundTerms.map(_.kind).toArray
+              GpuGenericTableJitReduceExec(
+                outAttrs, basePlan, inputOrds, dictLits, gkSlots, maxGroups,
+                aggKinds, outBufToTerm, outBufModes, outTypes, cudaSrc, kname, ptx)
+            }
         }
     }
   }
@@ -1864,6 +1897,7 @@ case class GpuGenericHighCardJitAggExec(
     val oTypes = outTypes
     val src = cudaSrc
     val kn = kernelName
+    val ptx = precompiledPtx
 
     child.executeColumnar().mapPartitions { iter =>
       iter.flatMap { batch =>
@@ -1875,7 +1909,7 @@ case class GpuGenericHighCardJitAggExec(
               val vCols = vOrds.map(o => b.column(o).asInstanceOf[GpuColumnVector].getBase)
               withResource(new CudfTable(gCols: _*)) { gkTbl =>
                 withResource(new CudfTable(vCols: _*)) { valTbl =>
-                  val res = GpuJitReducePool.withProgram(src, kn) { prog =>
+                  val res = GpuJitReducePool.withProgram(src, kn, ptx) { prog =>
                     prog.runHighCardGroupBy(gkTbl, valTbl, dlits, ak)
                   }
                   withResource(res) { r =>

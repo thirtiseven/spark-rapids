@@ -259,19 +259,29 @@ trait GpuPartitioning extends Partitioning {
   }
 
   private def isLencShuffleSupported(table: Table): Boolean = {
-    if (!org.apache.spark.sql.internal.SQLConf.get
-        .getConfString("spark.rapids.sql.lenc.shuffleEnabled", "false").toBoolean) {
+    val conf = org.apache.spark.sql.internal.SQLConf.get
+    if (!conf.getConfString("spark.rapids.sql.lenc.shuffleEnabled", "false").toBoolean) {
+      return false
+    }
+    // Skip multi-pass GPU compression on tiny shuffle batches where metadata + kernel launch
+    // latency exceeds transferring the uncompressed payload via single-kernel KudoGpuSerializer.
+    val minRows = conf.getConfString("spark.rapids.sql.lenc.shuffleMinRows", "4096").toLong
+    val minBytes = conf.getConfString("spark.rapids.sql.lenc.shuffleMinBytes", "131072").toLong
+    if (table.getRowCount < minRows) {
       return false
     }
     var i = 0
     val nc = table.getNumberOfColumns
+    var totalDevBytes = 0L
     while (i < nc) {
-      if (table.getColumn(i).getType.isNestedType) {
+      val cv = table.getColumn(i)
+      if (cv.getType.isNestedType) {
         return false
       }
+      totalDevBytes += cv.getDeviceMemorySize
       i += 1
     }
-    true
+    totalDevBytes >= minBytes
   }
 
   private def gpuSplitAndSerialize(table: Table, slices: Int*): Array[DeviceMemoryBuffer] = {

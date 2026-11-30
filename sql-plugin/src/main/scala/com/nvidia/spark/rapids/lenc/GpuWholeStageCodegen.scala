@@ -194,6 +194,34 @@ object GpuWholeStageCodegenRewrite {
     }
   }
 
+  /**
+   * Unified tiered JIT PTX acquisition for StageIR on the Spark Driver:
+   * - jitMode="off"  -> None (skip StageIR)
+   * - jitMode="on"   -> synchronous Driver PTX compile (cached in WholeStageNative)
+   * - jitMode="auto" -> O(1) cache lookup: HIT returns PTX immediately (0 ms Warm compile),
+   *                     MISS triggers background Driver prewarm and returns None so Cold run #1
+   *                     pays 0 ms NVRTC stall while Warm run #2 hits full fused StageIR!
+   */
+  private def resolveStagePtx(
+      cudaBody: String,
+      kernelName: String,
+      preambleFlags: Int): Option[Array[Byte]] = {
+    val mode = com.nvidia.spark.rapids.GpuDictionaryUtils.jitMode()
+    if (mode == "off") {
+      None
+    } else if (mode == "auto") {
+      val cached = WholeStageNative.getCachedPtx(cudaBody, kernelName, preambleFlags)
+      if (cached != null) {
+        Some(cached)
+      } else {
+        WholeStageNative.prewarmPtxAsync(cudaBody, kernelName, preambleFlags)
+        None
+      }
+    } else {
+      Option(WholeStageNative.tryCompileToPtxCpuOnly(cudaBody, kernelName, preambleFlags))
+    }
+  }
+
   private def tryFuseWholeStageAgg(agg: GpuHashAggregateExec): Option[SparkPlan] = {
     if (agg.aggregateExpressions.isEmpty ||
         !agg.aggregateExpressions.forall(_.mode == Partial) ||
@@ -569,7 +597,7 @@ object GpuWholeStageCodegenRewrite {
     val aggSink = HashAggSink(groupExprs, gkDimStrSlot, gkDimIdx, cleanTerms, useSmemHotCache = enableSmemCache)
     val (cudaBody, kernelName, constBits, preambleFlags) =
       StageCompiler.compileAgg(initialEnv, ops.toSeq, aggSink, extraPFlags).getOrElse(return None)
-    val precompiledPtx = WholeStageNative.tryCompileToPtxCpuOnly(cudaBody, kernelName, preambleFlags)
+    val precompiledPtx = resolveStagePtx(cudaBody, kernelName, preambleFlags).getOrElse(return None)
 
     val outAttrs = agg.output
     val outTypes = outAttrs.map(_.dataType).toArray
@@ -670,8 +698,13 @@ object GpuWholeStageCodegenRewrite {
     val ops = Seq(FilterOp(factFilterOpt.get))
     val (countBody, scatterBody, constBits, preambleFlags) = StageCompiler.compileTwoPass(
       initialEnv, ops, Some(partExprs), outExprs).getOrElse(return None)
-    val countPtx = WholeStageNative.tryCompileToPtxCpuOnly(countBody, "ws_part_count", preambleFlags)
-    val scatterPtx = WholeStageNative.tryCompileToPtxCpuOnly(scatterBody, "ws_part_scatter", preambleFlags)
+    val countPtxOpt = resolveStagePtx(countBody, "ws_part_count", preambleFlags)
+    val scatterPtxOpt = resolveStagePtx(scatterBody, "ws_part_scatter", preambleFlags)
+    if (countPtxOpt.isEmpty || scatterPtxOpt.isEmpty) {
+      return None
+    }
+    val countPtx = countPtxOpt.get
+    val scatterPtx = scatterPtxOpt.get
 
     val fusedChild = GpuWholeStageFusedPartitionExec(
       output = shuf.output,
@@ -855,11 +888,13 @@ object GpuWholeStageCodegenRewrite {
 
     val (countBody, scatterBody, constBits, preambleFlags) = StageCompiler.compileTwoPass(
       initialEnv, ops.toSeq, None, outExprs).getOrElse(return None)
-    // Cut #2: Compile count & scatter PTX concurrently on Driver (2x faster cold Driver planning!)
-    val fCount = java.util.concurrent.CompletableFuture.supplyAsync(
-      () => WholeStageNative.tryCompileToPtxCpuOnly(countBody, "ws_part_count", preambleFlags))
-    val scatterPtx = WholeStageNative.tryCompileToPtxCpuOnly(scatterBody, "ws_part_scatter", preambleFlags)
-    val countPtx = fCount.get()
+    val countPtxOpt = resolveStagePtx(countBody, "ws_part_count", preambleFlags)
+    val scatterPtxOpt = resolveStagePtx(scatterBody, "ws_part_scatter", preambleFlags)
+    if (countPtxOpt.isEmpty || scatterPtxOpt.isEmpty) {
+      return None
+    }
+    val countPtx = countPtxOpt.get
+    val scatterPtx = scatterPtxOpt.get
     val dimSpecs = dimSlotMap.keys.toArray
 
     Some(GpuWholeStageStarJoinMaterializeExec(
@@ -999,8 +1034,13 @@ object GpuWholeStageCodegenRewrite {
     if (isRawShuffleOutput(leftPlan) || isRawShuffleOutput(rightPlan)) {
       return None
     }
-    val countPtx = WholeStageNative.tryCompileToPtxCpuOnly(countBody, "ws_part_count", preambleFlags)
-    val scatterPtx = WholeStageNative.tryCompileToPtxCpuOnly(scatterBody, "ws_part_scatter", preambleFlags)
+    val countPtxOpt = resolveStagePtx(countBody, "ws_part_count", preambleFlags)
+    val scatterPtxOpt = resolveStagePtx(scatterBody, "ws_part_scatter", preambleFlags)
+    if (countPtxOpt.isEmpty || scatterPtxOpt.isEmpty) {
+      return None
+    }
+    val countPtx = countPtxOpt.get
+    val scatterPtx = scatterPtxOpt.get
 
     Some(GpuWholeStageShuffledJoinExec(
       output = top.output,

@@ -1511,6 +1511,12 @@ object GpuLencFusedAgg {
 
     // Mode 0: Global Conditional Reduce (0 group keys)
     if (gpuGrouping.isEmpty) {
+      // Cost guard: a plain single-agg unfiltered reduce (e.g. TPC-DS Q48 SUM(ss_quantity)) already
+      // runs at full HBM bandwidth in cuDF reduce with 0 ms JIT cost, whereas huge >16-agg global
+      // subquery kernels (e.g. TPC-DS Q9 25-agg) create >1.8 MB task closures and heavy NVRTC cost.
+      if ((rawTerms.length < 2 && filterExprOpt.isEmpty) || rawTerms.length > 16) {
+        return None
+      }
       // Let GpuWholeStageCodegenRewrite fuse direct non-partitioned V1 Vortex global aggs so
       // compressed FastLanes BitPacked+FoR / ALP / FSST segments execute directly in GPU registers
       // (while >256 tiny Hive daily partition files like Q9 stay on Route A-Deep 8-stream merge!).

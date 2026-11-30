@@ -594,6 +594,12 @@ object GpuWholeStageCodegenRewrite {
 
     // Activate Step 2 Block Shared-Mem 256-slot hot-key cache on Expand(ROLLUP) & 1-agg grouped stages!
     val enableSmemCache = groupExprs.nonEmpty && cleanTerms.length == 1
+    // Skip multi-agg Expand(ROLLUP/CUBE) stages without SMEM hot-key caching (e.g. TPC-DS Q27
+    // 4-avg ROLLUP) where un-cached global atomics on hot (NULL, NULL) keys contend heavily on SF3000.
+    val hasExpandOp = ops.exists(_.isInstanceOf[ExpandOp])
+    if (hasExpandOp && !enableSmemCache) {
+      return None
+    }
     val aggSink = HashAggSink(groupExprs, gkDimStrSlot, gkDimIdx, cleanTerms, useSmemHotCache = enableSmemCache)
     val (cudaBody, kernelName, constBits, preambleFlags) =
       StageCompiler.compileAgg(initialEnv, ops.toSeq, aggSink, extraPFlags).getOrElse(return None)

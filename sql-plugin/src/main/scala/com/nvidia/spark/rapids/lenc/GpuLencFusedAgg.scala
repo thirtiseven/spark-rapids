@@ -1554,25 +1554,11 @@ object GpuLencFusedAgg {
       if (m1.isDefined) return m1
     }
 
-    // Mode 2: Arbitrary High-Card & Block-Parallel Low-Card Conditional GroupBy over BOTH
-    // LeafExecNode scans (NF_J0048 36-way pivot) AND Post-Join plans (TPC-DS Q66 24-way CASE WHEN
-    // DECIMAL pivot, Q04 complex DECIMAL expressions, etc.). Keep GpuFilterExec below Mode 2
-    // (filterOpt = None) so cudf::groupby::get_groups never emits empty groups for filtered rows!
-    def hasConditionalBranch(e: Expression): Boolean = {
-      var hasBranch = false
-      e.foreach {
-        case _: GpuCaseWhen | _: GpuIf => hasBranch = true
-        case _ =>
-      }
-      hasBranch
-    }
-    val hasBranchTerm = rawTerms.exists(t => t.inputExpr.exists(hasConditionalBranch))
-    // Skip Mode 2 above GpuExpandExec: multi-DISTINCT shared-scan expansions (e.g. TPC-DS Q28
-    // 6-way COUNT(DISTINCT) with 7 mostly-NULL keys and 18 aggs) hit heavy atomic/group contention
-    // in GpuGenericHighCardJitAgg vs native GpuHashAggregate (57.7s -> 3.1s on SF3000).
+    // Mode 2: Restrict sort-based cudf::groupby::get_groups + per-group gather to Leaf scans
+    // with >=4 aggs (e.g. wide scan pivots); post-join aggregates on SF3000 (e.g. TPC-DS Q2/Q66)
+    // run 1.9x-6.8x faster on native O(N) hash-based GpuHashAggregate without sort/gather overhead.
     val hasExpandBelow = afterProj.find(_.isInstanceOf[com.nvidia.spark.rapids.GpuExpandExec]).isDefined
-    val admitMode2 = !hasExpandBelow && ((isLeafScan && rawTerms.length >= 4) ||
-      (!isLeafScan && (rawTerms.length >= 3 || hasBranchTerm)))
+    val admitMode2 = !hasExpandBelow && isLeafScan && rawTerms.length >= 4
     def resolveJitReducePtx(cudaSrc: String, kname: String): Option[Array[Byte]] = {
       val mode = com.nvidia.spark.rapids.GpuDictionaryUtils.jitMode()
       if (mode == "off") {

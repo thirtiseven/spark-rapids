@@ -509,7 +509,8 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
 
   // Each operator checks the mode and type on its own, so cover every operator in both modes.
   for ((dataType, ansi) <- Seq(
-      (ByteType, true), (LongType, true), (FloatType, false), (DoubleType, false))) {
+      (ByteType, true), (ShortType, true), (FloatType, false), (DoubleType, false),
+      (FloatType, true), (DoubleType, true))) {
     test(s"project AST JIT excludes $dataType arithmetic with ansi=$ansi") {
       val expressions = jitArithmetic(reference(0, dataType), reference(1, dataType), ansi)
       val wrapped = wrapOutputs(expressions.zipWithIndex.map { case (e, i) => alias(e, s"o$i") })
@@ -520,14 +521,16 @@ class GpuProjectAstJitSuite extends AnyFunSuite {
     }
   }
 
-  for (dataType <- Seq(ByteType, ShortType, IntegerType, LongType)) {
-    test(s"project AST JIT supports non-ANSI $dataType arithmetic") {
-      val expressions =
-        jitArithmetic(reference(0, dataType), reference(1, dataType), ansi = false)
+  for ((dataType, ansi) <- Seq(
+      (ByteType, false), (ShortType, false), (IntegerType, false), (LongType, false),
+      (IntegerType, true), (LongType, true))) {
+    test(s"project AST JIT supports $dataType arithmetic with ansi=$ansi") {
+      val expressions = jitArithmetic(reference(0, dataType), reference(1, dataType), ansi)
       val wrapped = wrapOutputs(expressions.zipWithIndex.map { case (e, i) => alias(e, s"o$i") })
 
       wrapped.zip(expressions).foreach { case (output, expression) =>
         assert(GpuAstJitExpression.extractTopLevel(output).exists(_.child == expression), output)
+        assertResult(ansi)(expression.hasSideEffects)
       }
     }
   }

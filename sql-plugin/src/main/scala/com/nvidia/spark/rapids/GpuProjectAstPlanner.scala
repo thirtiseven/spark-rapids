@@ -22,8 +22,9 @@ import scala.collection.mutable
 
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression, Literal}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
+import org.apache.spark.sql.execution.SparkPlan
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.{GpuAdd, GpuMultiply, GpuSubtract}
+import org.apache.spark.sql.rapids.{GpuAdd, GpuAnd, GpuMultiply, GpuOr, GpuSubtract}
 import org.apache.spark.sql.rapids.catalyst.expressions.{
   GpuEquivalentExpressions, GpuExpressionEquals}
 import org.apache.spark.sql.types.DataType
@@ -138,6 +139,24 @@ private[rapids] object GpuProjectAstPlanner {
       ast.child
     case jit: GpuAstJitExpression => jit.child
     case other => other
+  }
+
+  // A mandatory evaluation cannot depend on whether GPU tiering or multi-output JIT is on.
+  def materializeChecks(
+      expressions: Seq[Expression],
+      child: SparkPlan,
+      checks: Seq[GpuExpression]): (Seq[Expression], SparkPlan) = {
+    if (checks.isEmpty) {
+      (expressions, child)
+    } else {
+      val aliases = checks.zipWithIndex.map { case (e, i) => GpuAlias(e, s"checked_$i")() }
+      val refs = mutable.HashMap.empty[GpuExpressionEquals, Expression]
+      aliases.foreach(a => refs.put(GpuExpressionEquals(a.child), a.toAttribute))
+      val rewritten = expressions.map(
+        GpuEquivalentExpressions.replaceWithSemanticCommonRef(_, refs))
+      val outputs = (child.output ++ aliases).toList
+      (rewritten, GpuProjectExec(outputs, child)())
+    }
   }
 
   def wrapOutputs(
@@ -321,18 +340,28 @@ private[rapids] object GpuProjectAstPlanner {
           !backendWithin(node, AstInterpreted).contains(AstInterpreted)
       }
 
+    // A guarded operand is not an ordinary input column: its producing tier would run even
+    // on rows that skip it. Keep the whole control tree, or leave it on its original backend.
+    private def requiresWholeTree(expression: GpuExpression): Boolean = expression match {
+      case _: GpuConditionalExpression | _: GpuCoalesce | _: GpuAnd | _: GpuOr |
+           _: GpuAtLeastNNonNulls => true
+      case _ => false
+    }
+
     // A region inlines children on its own backend and reads all other children from earlier
     // tiers, so it cannot contain a child that supports neither.
     private def canHostRegion(expression: GpuExpression, backend: Backend): Boolean =
-      expression.children.forall { child =>
-        isLeaf(stripAlias(child)) || canMaterialize(child) ||
-          backendWithin(child, backend).contains(backend)
-      }
+      (backend != AstJit || !requiresWholeTree(expression)) &&
+        expression.children.forall { child =>
+          isLeaf(stripAlias(child)) || canMaterialize(child) ||
+            backendWithin(child, backend).contains(backend)
+        }
 
     // Expressions that scope their children, such as lambdas, opt out of placement. CPU
     // expressions, including the CPU side of a bridge, stay opaque.
     private def canPlanChildren(expression: Expression): Boolean = expression match {
-      case gpu: GpuExpression => !gpu.disableTieredProjectCombine
+      case gpu: GpuExpression =>
+        !gpu.disableTieredProjectCombine && !(enableAstJit && requiresWholeTree(gpu))
       case _ => false
     }
 

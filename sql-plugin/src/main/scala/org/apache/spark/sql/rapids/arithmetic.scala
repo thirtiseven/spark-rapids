@@ -158,6 +158,14 @@ object GpuAnsi {
   def needBasicOpOverflowCheck(dt: DataType): Boolean =
     dt.isInstanceOf[IntegralType]
 
+  // Narrow ANSI arithmetic needs the two operands for BINARY_ARITHMETIC_OVERFLOW.
+  // Row IR only reports the failing operation and row, not intermediate values.
+  def supportsIntegralAstJit(dt: DataType, failOnError: Boolean): Boolean = dt match {
+    case IntegerType | LongType => true
+    case ByteType | ShortType => !failOnError
+    case _ => false
+  }
+
   def minValueScalar(dt: DataType): Scalar = dt match {
     case ByteType => Scalar.fromByte(Byte.MinValue)
     case ShortType => Scalar.fromShort(Short.MinValue)
@@ -193,7 +201,7 @@ object GpuAnsi {
 }
 
 case class GpuUnaryMinus(child: Expression, failOnError: Boolean) extends GpuUnaryExpression
-    with ExpectsInputTypes with NullIntolerantShim {
+    with ExpectsInputTypes with NullIntolerantShim with GpuCheckedAstJit {
   override def inputTypes: Seq[AbstractDataType] = Seq(TypeCollection.NumericAndInterval)
 
   override def dataType: DataType = child.dataType
@@ -202,7 +210,7 @@ case class GpuUnaryMinus(child: Expression, failOnError: Boolean) extends GpuUna
 
   override def sql: String = s"(- ${child.sql})"
 
-  override def selfSupportsAstJit: Boolean = !failOnError && dataType.isInstanceOf[IntegralType]
+  override def selfSupportsAstJit: Boolean = GpuAnsi.supportsIntegralAstJit(dataType, failOnError)
 
   override def selfIsAstJitOperator: Boolean = selfSupportsAstJit
 
@@ -253,16 +261,20 @@ case class GpuUnaryMinus(child: Expression, failOnError: Boolean) extends GpuUna
   }) && !(failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType))
 
   override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
-    val literalZero = dataType match {
-      case ByteType => ast.Literal.ofByte(0.toByte)
-      case ShortType => ast.Literal.ofShort(0.toShort)
-      case LongType => ast.Literal.ofLong(0)
-      case FloatType => ast.Literal.ofFloat(0)
-      case DoubleType => ast.Literal.ofDouble(0)
-      case IntegerType => ast.Literal.ofInt(0)
+    val input = child.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns)
+    if (failOnError && selfSupportsAstJit) {
+      checkedAst(ast.JitOperator.NEG_OVERFLOW, input)
+    } else {
+      val literalZero = dataType match {
+        case ByteType => ast.Literal.ofByte(0.toByte)
+        case ShortType => ast.Literal.ofShort(0.toShort)
+        case LongType => ast.Literal.ofLong(0)
+        case FloatType => ast.Literal.ofFloat(0)
+        case DoubleType => ast.Literal.ofDouble(0)
+        case IntegerType => ast.Literal.ofInt(0)
+      }
+      new ast.BinaryOperation(ast.BinaryOperator.SUB, literalZero, input)
     }
-    new ast.BinaryOperation(ast.BinaryOperator.SUB, literalZero,
-      child.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns))
   }
 }
 
@@ -288,7 +300,7 @@ case class GpuUnaryPositive(child: Expression) extends GpuUnaryExpression
 }
 
 case class GpuAbs(child: Expression, failOnError: Boolean) extends CudfUnaryExpression
-    with ExpectsInputTypes with NullIntolerantShim {
+    with ExpectsInputTypes with NullIntolerantShim with GpuCheckedAstJit {
   override def inputTypes: Seq[AbstractDataType] = Seq(TypeCollection.NumericAndInterval)
 
   override def dataType: DataType = child.dataType
@@ -302,7 +314,16 @@ case class GpuAbs(child: Expression, failOnError: Boolean) extends CudfUnaryExpr
     !GpuTypeShims.isSupportedYearMonthType(dataType)
 
   override protected def astJitCompatible: Boolean =
-    !failOnError && dataType.isInstanceOf[IntegralType]
+    GpuAnsi.supportsIntegralAstJit(dataType, failOnError)
+
+  override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
+    if (failOnError && astJitCompatible) {
+      checkedAst(ast.JitOperator.ABS_OVERFLOW,
+        child.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns))
+    } else {
+      super.convertToAst(numFirstTableColumns)
+    }
+  }
 
   override def hasSideEffects: Boolean = super.hasSideEffects ||
     (failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType))
@@ -331,7 +352,24 @@ case class GpuAbs(child: Expression, failOnError: Boolean) extends CudfUnaryExpr
   }
 }
 
-abstract class GpuAddBase extends CudfBinaryArithmetic with Serializable {
+trait GpuIntegralAstArithmetic extends CudfBinaryArithmetic with GpuCheckedAstJit {
+  protected def checkedOperator: ast.JitOperator
+
+  override protected def astJitCompatible: Boolean =
+    GpuAnsi.supportsIntegralAstJit(dataType, failOnError) && GpuCheckedAstJit.canGuard(left, right)
+
+  override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
+    if (failOnError && astJitCompatible) {
+      GpuCheckedAstJit.binary(left, right, dataType, numFirstTableColumns) { (lhs, rhs) =>
+        checkedAst(checkedOperator, lhs, rhs)
+      }
+    } else {
+      super.convertToAst(numFirstTableColumns)
+    }
+  }
+}
+
+abstract class GpuAddBase extends GpuIntegralAstArithmetic with Serializable {
   override def inputType: AbstractDataType = TypeCollection.NumericAndInterval
 
   override def symbol: String = "+"
@@ -345,8 +383,7 @@ abstract class GpuAddBase extends CudfBinaryArithmetic with Serializable {
     !GpuTypeShims.isSupportedDayTimeType(dataType) &&
     !GpuTypeShims.isSupportedYearMonthType(dataType) && !dataType.isInstanceOf[DecimalType]
 
-  override protected def astJitCompatible: Boolean =
-    !failOnError && dataType.isInstanceOf[IntegralType]
+  override protected def checkedOperator: ast.JitOperator = ast.JitOperator.ADD_OVERFLOW
 
   override def hasSideEffects: Boolean =
     (failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType)) || super.hasSideEffects
@@ -372,7 +409,7 @@ abstract class GpuAddBase extends CudfBinaryArithmetic with Serializable {
   }
 }
 
-abstract class GpuSubtractBase extends CudfBinaryArithmetic with Serializable {
+abstract class GpuSubtractBase extends GpuIntegralAstArithmetic with Serializable {
   override def inputType: AbstractDataType = TypeCollection.NumericAndInterval
 
   override def symbol: String = "-"
@@ -386,8 +423,7 @@ abstract class GpuSubtractBase extends CudfBinaryArithmetic with Serializable {
     !GpuTypeShims.isSupportedDayTimeType(dataType) &&
     !GpuTypeShims.isSupportedYearMonthType(dataType) && !dataType.isInstanceOf[DecimalType]
 
-  override protected def astJitCompatible: Boolean =
-    !failOnError && dataType.isInstanceOf[IntegralType]
+  override protected def checkedOperator: ast.JitOperator = ast.JitOperator.SUB_OVERFLOW
 
   private[this] def decimalOpOverflowCheck(
       lhs: BinaryOperable,
@@ -661,7 +697,7 @@ case class GpuMultiply(
     right: Expression,
     failOnError: Boolean = SQLConf.get.ansiEnabled)(
     override val origin: Origin = CurrentOrigin.get)
-    extends CudfBinaryArithmetic {
+    extends GpuIntegralAstArithmetic {
   override def otherCopyArgs: Seq[AnyRef] = origin :: Nil
 
   assert(!left.dataType.isInstanceOf[DecimalType],
@@ -678,8 +714,7 @@ case class GpuMultiply(
   override def selfConvertsToAst: Boolean = super.selfConvertsToAst &&
     !(failOnError && GpuAnsi.needBasicOpOverflowCheck(dataType))
 
-  override protected def astJitCompatible: Boolean =
-    !failOnError && dataType.isInstanceOf[IntegralType]
+  override protected def checkedOperator: ast.JitOperator = ast.JitOperator.MUL_OVERFLOW
 
   private def multiplyOverflowError(msg: String): ArithmeticException = {
     RapidsErrorUtils.arithmeticOverflowError(msg, origin)
@@ -733,9 +768,27 @@ case class GpuMultiply(
   }
 }
 
-trait GpuDivModLike extends CudfBinaryArithmetic {
+trait GpuDivModLike extends CudfBinaryArithmetic with GpuCheckedAstJit {
 
   override def nullable: Boolean = true
+
+  private def checkedOperator: Option[ast.JitOperator] = this match {
+    case _: GpuDivide if left.dataType == DoubleType => Some(ast.JitOperator.DIV_CHECK_ZERO)
+    case _: GpuIntegralDivide if left.dataType == LongType && checkDivideOverflow =>
+      Some(ast.JitOperator.DIV_OVERFLOW)
+    case _ => None
+  }
+
+  override protected def astJitCompatible: Boolean =
+    failOnError && left.dataType == right.dataType && checkedOperator.isDefined &&
+      GpuCheckedAstJit.canGuard(right, left)
+
+  override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
+    require(astJitCompatible, s"$this is not supported by AST")
+    GpuCheckedAstJit.binary(right, left, dataType, numFirstTableColumns) { (rhs, lhs) =>
+      checkedAst(checkedOperator.get, lhs, rhs)
+    }
+  }
 
   // Whether we should check overflow or not in ANSI mode.
   protected def checkDivideOverflow: Boolean = false

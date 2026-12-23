@@ -25,7 +25,7 @@ import com.nvidia.spark.rapids.shims.NullIntolerantShim
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.util.TypeUtils
-import org.apache.spark.sql.types.{AbstractDataType, AnyDataType, BooleanType, DataType, DoubleType, FloatType}
+import org.apache.spark.sql.types.{AbstractDataType, AnyDataType, BooleanType, DataType, DoubleType, FloatType, IntegralType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 
@@ -39,9 +39,12 @@ case class GpuNot(child: Expression) extends CudfUnaryExpression
 
   override def unaryOp: UnaryOp = UnaryOp.NOT
 
+  override protected def astJitCompatible: Boolean = true
+  override def selfTriggersAstJit: Boolean = false
+
   override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
     child match {
-      case c: GpuEqualTo =>
+      case c: GpuEqualTo if !c.hasSideEffects =>
         // optimize the AST expression since Spark doesn't have a NotEqual
         new ast.BinaryOperation(ast.BinaryOperator.NOT_EQUAL,
           c.left.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns),
@@ -54,6 +57,9 @@ case class GpuNot(child: Expression) extends CudfUnaryExpression
 abstract class CudfBinaryPredicateWithSideEffect extends CudfBinaryOperator with Predicate {
 
   override def inputType: AbstractDataType = BooleanType
+
+  override protected def astJitCompatible: Boolean = astOperator.isDefined
+  override def selfTriggersAstJit: Boolean = false
 
   def shortCircuitVal: Boolean
   def shouldShortCircuit(col: GpuColumnVector): Boolean
@@ -151,6 +157,32 @@ case class GpuOr(left: Expression, right: Expression) extends CudfBinaryPredicat
 }
 
 abstract class CudfBinaryComparison extends CudfBinaryOperator with Predicate {
+  // cuDF orders NaN differently from Spark. An ANSI quotient of finite inputs cannot be NaN:
+  // a zero divisor reports an error instead. Do not admit arbitrary floating-point columns.
+  private def finiteDouble(e: Expression): Boolean = e match {
+    case c: GpuCast => c.dataType == DoubleType && c.child.dataType.isInstanceOf[IntegralType]
+    case GpuLiteral(d: Double, DoubleType) => java.lang.Double.isFinite(d)
+    case _ => false
+  }
+
+  private def comparable(e: Expression): Boolean = e match {
+    case d: GpuDivide => d.failOnError && finiteDouble(d.left) && finiteDouble(d.right)
+    case _ => e.dataType.isInstanceOf[IntegralType] || e.dataType == BooleanType || finiteDouble(e)
+  }
+
+  override protected def astJitCompatible: Boolean =
+    (astOperator.isDefined || isInstanceOf[GpuEqualTo]) && left.dataType == right.dataType &&
+      comparable(left) && comparable(right) && GpuCheckedAstJit.canGuard(left, right)
+
+  override def selfTriggersAstJit: Boolean = false
+
+  protected def astComparison(lhs: ast.AstExpression, rhs: ast.AstExpression): ast.AstExpression =
+    new ast.BinaryOperation(astOperator.getOrElse(
+      throw new IllegalStateException(s"$this is not supported by AST")), lhs, rhs)
+
+  override def convertToAst(numFirstTableColumns: Int): ast.AstExpression =
+    GpuCheckedAstJit.binary(left, right, dataType, numFirstTableColumns)(astComparison)
+
   // Note that we need to give a superset of allowable input types since orderable types are not
   // finitely enumerable. The allowable types are checked below by checkInputDataTypes.
   override def inputType: AbstractDataType = AnyDataType
@@ -225,13 +257,12 @@ case class GpuEqualTo(left: Expression, right: Expression) extends CudfBinaryCom
 
   override def selfConvertsToAst: Boolean = left.dataType == right.dataType
 
-  override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
+  override protected def astComparison(
+      lhs: ast.AstExpression, rhs: ast.AstExpression): ast.AstExpression = {
     // Currently AST computeColumn assumes nulls compare true for EQUAL, but NOT_EQUAL will
     // return null for null input.
     new ast.UnaryOperation(ast.UnaryOperator.NOT,
-      new ast.BinaryOperation(ast.BinaryOperator.NOT_EQUAL,
-        left.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns),
-        right.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns)))
+      new ast.BinaryOperation(ast.BinaryOperator.NOT_EQUAL, lhs, rhs))
   }
 }
 

@@ -466,19 +466,31 @@ class GpuProjectAstPlannerSuite extends AnyFunSuite {
   }
 
   for (ansi <- Seq(false, true)) {
-    test(s"conditional branches only materialize side-effect-free producers: ansi=$ansi") {
+    test(s"JIT keeps the complete IF and its arithmetic in one tier: ansi=$ansi") {
       val sqlConf = conf(legacy = true, jit = true, ansi = ansi)
       SQLConf.withExistingConf(sqlConf) {
         val branch = convert(Add(a, b), sqlConf)
         val expression = GpuAlias(GpuIf(GpuLiteral(false), branch, GpuLiteral(1L)), "result")()
         val tiers = bind(Seq(expression), sqlConf).exprTiers
         // ANSI addition can overflow for a row that IF does not select.
-        assertResult(if (ansi) 1 else 2)(tiers.size)
-        assertResult(if (ansi) 0 else 1)(
-          collectExpressions[GpuAstJitExpression](tiers.flatten).size)
+        assertResult(1)(tiers.size)
+        val jit = collectExpressions[GpuAstJitExpression](tiers.head)
+        assertResult(1)(jit.size)
+        assert(jit.head.child.isInstanceOf[GpuIf])
         assertResult(1)(collectExpressions[GpuAdd](tiers.flatten).size)
-        assert(collectExpressions[GpuIf](tiers.last).nonEmpty)
       }
+    }
+  }
+
+  test("a non-JIT branch cannot be precomputed to make its IF eligible") {
+    val sqlConf = conf(legacy = true, jit = true, ansi = true)
+    SQLConf.withExistingConf(sqlConf) {
+      val branch = GpuGreatest(Seq(convert(Add(a, b), sqlConf), c))
+      val expression = GpuAlias(GpuIf(GpuLiteral(false), branch, GpuLiteral(1L)), "result")()
+      val tiers = bind(Seq(expression), sqlConf).exprTiers
+      assertResult(1)(tiers.size)
+      assert(collectExpressions[GpuProjectAstExpressionBase](tiers.head).isEmpty)
+      assertResult(1)(collectExpressions[GpuAdd](collectExpressions[GpuIf](tiers.head)).size)
     }
   }
 
@@ -495,7 +507,8 @@ class GpuProjectAstPlannerSuite extends AnyFunSuite {
         val parent = if (operator == "AND") collectExpressions[GpuAnd](tiers.last)
           else collectExpressions[GpuOr](tiers.last)
         assertResult(1)(collectExpressions[GpuAdd](parent).size)
-        assert(collectExpressions[GpuProjectAstExpressionBase](tiers.last).isEmpty)
+        assertResult(if (jit) 1 else 0)(collectExpressions[GpuAstJitExpression](tiers.last).size)
+        assert(collectExpressions[GpuProjectAstExpression](tiers.last).isEmpty)
       }
     }
   }

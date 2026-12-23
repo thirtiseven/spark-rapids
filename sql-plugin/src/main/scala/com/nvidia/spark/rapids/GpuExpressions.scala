@@ -440,7 +440,8 @@ trait CudfBinaryExpression extends GpuBinaryExpression {
   def castOutputAtEnd: Boolean = false
   def astOperator: Option[ast.BinaryOperator] = None
 
-  override final def selfSupportsAstJit: Boolean = astOperator.isDefined && astJitCompatible
+  // Some checked JIT operators (e.g. division) have no interpreted AST equivalent.
+  override final def selfSupportsAstJit: Boolean = astJitCompatible
 
   /** Whether this operator's execution modes and types work with AST JIT. */
   protected def astJitCompatible: Boolean = false

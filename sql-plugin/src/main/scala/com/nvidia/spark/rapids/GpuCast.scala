@@ -29,7 +29,7 @@ import com.nvidia.spark.rapids.shims.{AnsiUtil, CastTimeToIntShim, GpuCastShims,
 import org.apache.commons.text.StringEscapeUtils
 
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
-import org.apache.spark.sql.catalyst.expressions.{Cast, Expression, TimeZoneAwareExpression}
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Cast, Expression, TimeZoneAwareExpression}
 import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, Origin, UnaryLike}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_SECOND
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
@@ -1747,7 +1747,8 @@ case class GpuCast(
     legacyCastComplexTypesToString: Boolean = false,
     stringToDateAnsiModeEnabled: Boolean = false)(
     override val origin: Origin = CurrentOrigin.get)
-  extends GpuUnaryExpression with TimeZoneAwareExpression with NullIntolerantShim {
+  extends GpuUnaryExpression with TimeZoneAwareExpression with NullIntolerantShim
+      with GpuCheckedAstJit {
 
   override def otherCopyArgs: Seq[AnyRef] = origin :: Nil
 
@@ -1762,6 +1763,8 @@ case class GpuCast(
       (ansiMode && GpuCast.hasFloatingPointToDecimalCast(child.dataType, dataType)) || {
     (child.dataType, dataType) match {
       case (StringType, _) if ansiMode => true
+      case (from @ (IntegerType | LongType), to: DecimalType) if ansiMode =>
+        to.precision - to.scale < DecimalUtil.asDecimalType(from).precision
       case (TimestampType, ByteType | ShortType | IntegerType) if ansiMode => true
       case (_: DecimalType, LongType) if ansiMode => true
       case (LongType | _: DecimalType, IntegerType) if ansiMode => true
@@ -1822,12 +1825,19 @@ case class GpuCast(
     case _ => s"CAST(${child.sql} AS ${dataType.sql})"
   }
 
-  // Integral widening is exact and cannot fail, so AST JIT can keep it inside a consumer's kernel
-  // instead of materializing the widened column.
+  // Keep numeric widening in the consumer's kernel, including casts inserted for Spark '/'.
   private def astJitCastOperator: Option[ast.JitOperator] = (child.dataType, dataType) match {
     case (ByteType, ShortType) => Some(ast.JitOperator.CAST_TO_INT16)
     case (ByteType | ShortType, IntegerType) => Some(ast.JitOperator.CAST_TO_INT32)
     case (ByteType | ShortType | IntegerType, LongType) => Some(ast.JitOperator.CAST_TO_INT64)
+    case (ByteType | ShortType | IntegerType | LongType, DoubleType) =>
+      Some(ast.JitOperator.CAST_TO_FLOAT64)
+    // Only a direct input lets us recover the offending value on the error path. Check
+    // precision before narrowing a long to decimal32, or it may silently wrap into range.
+    case (IntegerType | LongType, dt: DecimalType) if ansiMode && dt.scale == 0 &&
+        dt.precision > 0 && dt.precision <= DType.DECIMAL64_MAX_PRECISION &&
+        (child.isInstanceOf[AttributeReference] || child.isInstanceOf[GpuBoundReference]) =>
+      Some(ast.JitOperator.CAST_TO_DECIMAL64)
     case _ => None
   }
 
@@ -1841,8 +1851,19 @@ case class GpuCast(
   override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
     val jitOp = astJitCastOperator.getOrElse(
       throw new IllegalStateException(s"$this is not supported by AST"))
-    new ast.JitOperation(jitOp,
+    val cast = new ast.JitOperation(jitOp,
       child.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns))
+    dataType match {
+      case dt: DecimalType =>
+        val checked = checkedAst(ast.JitOperator.CHECK_PRECISION,
+          cast, ast.Literal.ofInt(dt.precision))
+        if (dt.precision <= DType.DECIMAL32_MAX_PRECISION) {
+          new ast.JitOperation(ast.JitOperator.CAST_TO_DECIMAL32, checked)
+        } else {
+          checked
+        }
+      case _ => cast
+    }
   }
 
   override def doColumnar(input: GpuColumnVector): ColumnVector = {

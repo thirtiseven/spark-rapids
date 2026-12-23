@@ -164,6 +164,32 @@ case class InRuleMeta(
     case (expression, _) => expression.isInstanceOf[Literal]
   }
   private lazy val gpuDynamicExpressions = dynamicListItems.map(_._2.convertToGpu())
+  private lazy val hasFallibleCandidate = gpuDynamicExpressions.exists {
+    case gpu: GpuExpression => gpu.hasSideEffects
+    case _ => false
+  }
+
+  // GpuIn normally groups literals first and eagerly projects every candidate. For a direct
+  // Project output, keep the original order in a lazy OR tree. Only repeat an input reference,
+  // never an expression computing the search value. The outer IF skips the entire list on NULL.
+  private lazy val lazyIn = {
+    val projectOutput = parent.exists {
+      case alias: AliasRuleMeta => alias.parent.exists(_.isInstanceOf[GpuProjectExecMeta])
+      case _ => false
+    }
+    if (projectOutput && conf.isProjectAstJitEnabled && !conf.isNativeExpressionsEnabled &&
+        in.value.isInstanceOf[AttributeReference] && in.list.size <= GpuIn.MAX_DYNAMIC_LIST_SIZE &&
+        (in.value.dataType == IntegerType || in.value.dataType == LongType) &&
+        childExprs.forall(_.canExprTreeBeReplaced)) {
+      val value = childExprs.head.convertToGpu()
+      val matches = childExprs.tail.map(c => GpuEqualTo(value, c.convertToGpu()))
+      val anyMatch = matches.tail.foldLeft[GpuExpression](matches.head)(GpuOr(_, _))
+      val tree = GpuIf(GpuIsNull(value), GpuLiteral(null, BooleanType), anyMatch)
+      Some(tree).filter(GpuAstJitExpression.canUseAstJit)
+    } else {
+      None
+    }
+  }
 
   override def tagExprForGpu(): Unit = {
     if (!allListItemsAreLiterals) {
@@ -177,10 +203,7 @@ case class InRuleMeta(
         // CPU bridges are inserted after tagging, so verify the entire expression tree
         // before converting it to inspect side effects.
         willNotWorkOnGpu("dynamic IN list expressions must run entirely on GPU")
-      } else if (gpuDynamicExpressions.exists {
-          case gpuExpression: GpuExpression => gpuExpression.hasSideEffects
-          case _ => false
-        }) {
+      } else if (hasFallibleCandidate && lazyIn.isEmpty) {
         willNotWorkOnGpu("dynamic IN list expressions with side effects are not supported")
       }
     }
@@ -191,6 +214,8 @@ case class InRuleMeta(
     if (allListItemsAreLiterals) {
       GpuInSet(gpuValue, in.list.asInstanceOf[Seq[Literal]].map(_.value),
         useInSetSemantics = false)
+    } else if (hasFallibleCandidate) {
+      lazyIn.get
     } else {
       val literalValues = in.list.collect { case literal: Literal => literal.value }
       GpuIn(gpuValue, literalValues, gpuDynamicExpressions)

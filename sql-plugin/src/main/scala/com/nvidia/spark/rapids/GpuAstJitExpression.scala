@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids
 
 import scala.collection.mutable
 
-import ai.rapids.cudf.{DType, Table}
+import ai.rapids.cudf.{CudfEvaluationException, DType, Table}
 import ai.rapids.cudf.ast.{AstExpression, AstJitProgram, CompiledExpression}
 import com.nvidia.spark.rapids.Arm.withResource
 import com.nvidia.spark.rapids.GpuMetric._
@@ -81,7 +81,7 @@ object GpuAstJitExpression {
 
   private[rapids] def canUseAstJit(expression: Expression): Boolean = expression match {
     case gpuExpression: GpuExpression =>
-      isSupportedDataType(expression.dataType) &&
+      expression.deterministic && isSupportedDataType(expression.dataType) &&
         gpuExpression.supportsAstJit && gpuExpression.containsAstJitTrigger
     case _ => false
   }
@@ -152,7 +152,7 @@ object GpuAstJitExpression {
     require(expressions.nonEmpty, "AST JIT requires at least one expression")
     val owner = expressions.head
     val program = owner.getJitProgram(expressions, table)
-    owner.withComputeMetrics(table.getRowCount) {
+    owner.withComputeMetrics(table) {
       withResource(program.computeTable(table)) { result =>
         GpuColumnVector.from(result, expressions.map(_.dataType).toArray)
       }
@@ -298,11 +298,17 @@ case class GpuAstJitExpression(child: GpuExpression, groupId: Int = 0)
     evalTime = metrics.getOrElse(AST_JIT_EVAL_TIME, NoopMetric)
   }
 
-  override private[rapids] def withComputeMetrics[T](rows: Long)(body: => T): T = {
+  override private[rapids] def withComputeMetrics[T](table: Table)(body: => T): T = {
     // Count group work, including retries, rather than unique Project input rows.
     evalAttempts += 1
-    evalRows += rows
-    evalTime.ns { super.withComputeMetrics(rows)(body) }
+    evalRows += table.getRowCount
+    try {
+      evalTime.ns { super.withComputeMetrics(table)(body) }
+    } catch {
+      case error: CudfEvaluationException =>
+        val outputs = if (jitProgramGroup == null) Seq(this) else jitProgramGroup.expressions
+        throw GpuCheckedAstJit.translate(error, outputs, table)
+    }
   }
 
   override def disableTieredProjectCombine: Boolean = true

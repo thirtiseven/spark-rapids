@@ -70,14 +70,14 @@ trait GpuProjectAstExpressionBase
 
   private[rapids] final def computeColumn(table: Table): GpuColumnVector = {
     val compiled = getCompiledExpression
-    withComputeMetrics(table.getRowCount) {
+    withComputeMetrics(table) {
       closeOnExcept(compiled.computeColumn(table)) { result =>
         GpuColumnVector.from(result, dataType)
       }
     }
   }
 
-  private[rapids] def withComputeMetrics[T](rows: Long)(body: => T): T =
+  private[rapids] def withComputeMetrics[T](table: Table)(body: => T): T =
     NvtxIdWithMetrics(computeNvtxId, opTime)(body)
 
   private[rapids] final def withCompileMetrics[T](body: => T): T =

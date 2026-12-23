@@ -532,7 +532,8 @@ def test_project_ast_keeps_skipped_side_effects(expr, backend):
         'spark.rapids.sql.projectAstJitEnabled': str(backend != 'legacy').lower(),
     })
     assert_cpu_and_gpu_are_equal_collect_with_capture(
-        project, exist_classes='GpuProjectExec', conf=conf)
+        project, exist_classes='GpuProjectExec' if backend == 'legacy' else 'GpuProjectExec,AST_JIT',
+        conf=conf)
 
 @pytest.mark.parametrize('data_gen', [int_gen, long_gen], ids=idfn)
 # Both legacy roots share a + b with the JIT output; the second also has a JIT-capable sibling.

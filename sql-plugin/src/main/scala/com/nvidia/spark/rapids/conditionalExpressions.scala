@@ -146,6 +146,21 @@ object GpuExpressionWithSideEffectUtils {
 trait GpuConditionalExpression extends ComplexTypeMergingExpression with GpuExpression
   with ShimExpression {
 
+  override def selfSupportsAstJit: Boolean = GpuAstJitExpression.isSupportedDataType(dataType)
+
+  override def selfIsAstJitOperator: Boolean = selfSupportsAstJit
+
+  protected def astIf(
+      condition: Expression,
+      whenTrue: Expression,
+      whenFalse: ast.AstExpression,
+      numFirstTableColumns: Int): ast.AstExpression = {
+    // cuDF takes the predicate last. Like Spark, a null predicate selects the false branch.
+    new ast.JitOperation(ast.JitOperator.IF_ELSE,
+      whenTrue.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns),
+      whenFalse, condition.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns))
+  }
+
   protected def computeIfElse(
       batch: ColumnarBatch,
       predExpr: Expression,
@@ -188,6 +203,11 @@ case class GpuIf(
 
   override def children: Seq[Expression] = predicateExpr :: trueExpr :: falseExpr :: Nil
   override def nullable: Boolean = trueExpr.nullable || falseExpr.nullable
+
+  override def convertToAst(numFirstTableColumns: Int): ast.AstExpression =
+    astIf(predicateExpr, trueExpr,
+      falseExpr.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns),
+      numFirstTableColumns)
 
   override def checkInputDataTypes(): TypeCheckResult = {
     if (predicateExpr.dataType != BooleanType) {
@@ -318,6 +338,15 @@ case class GpuCaseWhen(
   import GpuExpressionWithSideEffectUtils._
 
   override def children: Seq[Expression] = branches.flatMap(b => b._1 :: b._2 :: Nil) ++ elseValue
+
+  override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
+    val fallback = elseValue.map(_.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns))
+      .getOrElse(ast.Literal.ofNull(GpuColumnVector.getNonNestedRapidsType(dataType)))
+    // Later WHEN predicates belong to the preceding ELSE, not to the enclosing scope.
+    branches.foldRight(fallback) { case ((condition, value), rest) =>
+      astIf(condition, value, rest, numFirstTableColumns)
+    }
+  }
 
   // both then and else expressions should be considered.
   @transient

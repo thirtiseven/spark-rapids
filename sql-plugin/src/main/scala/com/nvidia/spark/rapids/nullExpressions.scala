@@ -55,6 +55,14 @@ object GpuNvl {
 case class GpuCoalesce(children: Seq[Expression]) extends GpuExpression
     with ShimExpression with ComplexTypeMergingExpression {
 
+  override def selfSupportsAstJit: Boolean = GpuAstJitExpression.isSupportedDataType(dataType)
+
+  override def selfIsAstJitOperator: Boolean = selfSupportsAstJit
+
+  override def convertToAst(numFirstTableColumns: Int): ast.AstExpression =
+    children.map(_.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns))
+      .reduceRight((first, rest) => new ast.JitOperation(ast.JitOperator.COALESCE, first, rest))
+
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
     // runningResult has precedence over runningScalar
     var runningResult: ColumnVector = null
@@ -129,6 +137,10 @@ case class GpuCoalesce(children: Seq[Expression]) extends GpuExpression
 case class GpuIsNull(child: Expression) extends GpuUnaryExpression with Predicate {
   override def nullable: Boolean = false
 
+  override def selfSupportsAstJit: Boolean = GpuAstJitExpression.isSupportedDataType(child.dataType)
+  override def selfIsAstJitOperator: Boolean = selfSupportsAstJit
+  override def selfTriggersAstJit: Boolean = false
+
   override def sql: String = s"(${child.sql} IS NULL)"
 
   override def doColumnar(input: GpuColumnVector): ColumnVector =
@@ -144,6 +156,10 @@ case class GpuIsNull(child: Expression) extends GpuUnaryExpression with Predicat
 
 case class GpuIsNotNull(child: Expression) extends GpuUnaryExpression with Predicate {
   override def nullable: Boolean = false
+
+  override def selfSupportsAstJit: Boolean = GpuAstJitExpression.isSupportedDataType(child.dataType)
+  override def selfIsAstJitOperator: Boolean = selfSupportsAstJit
+  override def selfTriggersAstJit: Boolean = false
 
   override def sql: String = s"(${child.sql} IS NOT NULL)"
 
@@ -201,6 +217,21 @@ case class GpuAtLeastNNonNulls(
   override def foldable: Boolean = exprs.forall(_.foldable)
   override def toString: String = s"GpuAtLeastNNulls(n, ${children.mkString(",")})"
   override def children: Seq[Expression] = exprs
+
+  // For threshold one, the first valid value terminates the search. IS_NOT_NULL alone
+  // does not implement Spark's special treatment of NaN.
+  override def selfSupportsAstJit: Boolean = n == 1 && exprs.nonEmpty && exprs.forall { e =>
+    e.dataType != FloatType && e.dataType != DoubleType &&
+      GpuAstJitExpression.isSupportedDataType(e.dataType)
+  }
+
+  override def selfIsAstJitOperator: Boolean = selfSupportsAstJit
+
+  override def convertToAst(numFirstTableColumns: Int): ast.AstExpression =
+    exprs.map(e => GpuIsNotNull(e).convertToAst(numFirstTableColumns)).reduceLeft { (a, b) =>
+      new ast.BinaryOperation(ast.BinaryOperator.NULL_LOGICAL_OR, a, b)
+    }
+
   /**
    * Returns the result of evaluating this expression on the entire
    * `ColumnarBatch`. The result of calling this may be a single [[GpuColumnVector]] or a scalar

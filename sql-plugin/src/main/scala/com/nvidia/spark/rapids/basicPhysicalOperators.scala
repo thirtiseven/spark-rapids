@@ -60,13 +60,45 @@ class GpuProjectExecMeta(
   private def isTopLevelNullLiteral(expr: Expression): Boolean =
     GpuExpressionsUtils.extractGpuLit(expr).exists(_.value == null)
 
+  // Spark's Project codegen can evaluate a shared check *before* both uses, even when
+  // both would otherwise skip it (e.g. a + x*x, a - x*x with a=NULL). Ask Catalyst which
+  // expressions it lifts; merely counting occurrences would break IF/CASE branch scoping.
+  private def eagerChecks: Seq[GpuExpression] = {
+    val equivalents = new EquivalentExpressions
+    proj.projectList.foreach(equivalents.addExprTree(_))
+    val common = equivalents.getCommonSubexpressions
+    if (common.isEmpty) {
+      Seq.empty
+    } else {
+      val metas = new IdentityHashMap[Expression, BaseExprMeta[_]]()
+      def collect(meta: BaseExprMeta[_]): Unit = {
+        metas.put(meta.wrapped.asInstanceOf[Expression], meta)
+        meta.childExprs.foreach(collect)
+      }
+      childExprs.foreach(collect)
+      common.flatMap { expr =>
+        Option(metas.get(expr)).filter(_.canExprTreeBeReplaced).map(_.convertToGpu())
+      }.collect {
+        case gpu: GpuExpression if gpu.hasSideEffects && GpuAstJitExpression.canUseAstJit(gpu) =>
+          gpu
+      }
+    }
+  }
+
   override def convertToGpu(): GpuExec = {
     // Force list to avoid recursive Java serialization of lazy list Seq implementation
     val gpuExprs = GpuNativeExpressionPlanner.wrapProjectList(
       childExprs.map(_.convertToGpu().asInstanceOf[NamedExpression]).toList, conf)
     val gpuChild = childPlans.head.convertIfNeeded()
+    val checks = if (conf.isProjectAstJitEnabled && proj.conf.subexpressionEliminationEnabled &&
+        gpuExprs.exists(_.exists(_.isInstanceOf[GpuCheckedAstJit]))) {
+      eagerChecks
+    } else {
+      Seq.empty
+    }
+    val (inputs, child) = GpuProjectAstPlanner.materializeChecks(gpuExprs, gpuChild, checks)
     val projectList = GpuProjectAstPlanner.wrapProjectOutputs(
-      gpuExprs, proj.conf, conf.isProjectAstEnabled, conf.isProjectAstJitEnabled)
+      inputs, proj.conf, conf.isProjectAstEnabled, conf.isProjectAstJitEnabled)
         .map(_.asInstanceOf[NamedExpression]).toList
     // Report original eligibility here and final backend selection after tiering. These outputs
     // run on the GPU either way, so NOT_ON_GPU does not report them.
@@ -94,7 +126,7 @@ class GpuProjectExecMeta(
         logWarning(s"LEGACY PROJECT AST\n$explain")
       }
     }
-    GpuProjectExec(projectList, gpuChild)(Some(proj.projectList.toList))
+    GpuProjectExec(projectList, child)(Some(proj.projectList.toList))
   }
 }
 
@@ -886,14 +918,8 @@ case class GpuProjectExec(
     super.outputBatching
   }
 
-  override lazy val additionalMetrics: Map[String, GpuMetric] = Map(
+  override lazy val additionalMetrics: Map[String, GpuMetric] = createAstJitMetrics() ++ Map(
     KEY_NUM_PRE_SPLIT -> createMetric(DEBUG_LEVEL, "num pre-splits"),
-    AST_JIT_PROGRAM_BUILD_ATTEMPTS -> createMetric(DEBUG_LEVEL, "AST JIT program build attempts"),
-    AST_JIT_PROGRAM_CACHE_HITS -> createMetric(DEBUG_LEVEL, "AST JIT bound program cache hits"),
-    AST_JIT_PROGRAM_BUILD_TIME -> createNanoTimingMetric(DEBUG_LEVEL, "AST JIT program build time"),
-    AST_JIT_EVAL_ATTEMPTS -> createMetric(DEBUG_LEVEL, "AST JIT group evaluation attempts"),
-    AST_JIT_EVAL_ROWS -> createMetric(DEBUG_LEVEL, "AST JIT group input rows including retries"),
-    AST_JIT_EVAL_TIME -> createNanoTimingMetric(DEBUG_LEVEL, "AST JIT group evaluation time"),
     OP_TIME_LEGACY -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_OP_TIME_LEGACY),
     CPU_BRIDGE_PROCESSING_TIME -> createNanoTimingMetric(DEBUG_LEVEL, 
       DESCRIPTION_CPU_BRIDGE_PROCESSING_TIME),
@@ -1341,12 +1367,18 @@ case class GpuFilterExec(
   override def otherCopyArgs: Seq[AnyRef] =
     Seq[AnyRef](coalesceAfter.asInstanceOf[java.lang.Boolean])
 
+  private lazy val jitCondition = condition match {
+    case gpu: GpuExpression => RapidsConf.ENABLE_PROJECT_AST_JIT.get(conf) &&
+      gpu.hasSideEffects && GpuAstJitExpression.canUseAstJit(gpu)
+    case _ => false
+  }
+
   override lazy val additionalMetrics: Map[String, GpuMetric] = Map(
     OP_TIME_LEGACY -> createNanoTimingMetric(DEBUG_LEVEL, DESCRIPTION_OP_TIME_LEGACY),
     CPU_BRIDGE_PROCESSING_TIME -> createNanoTimingMetric(DEBUG_LEVEL, 
       DESCRIPTION_CPU_BRIDGE_PROCESSING_TIME),
     CPU_BRIDGE_WAIT_TIME -> createNanoTimingMetric(DEBUG_LEVEL, 
-      DESCRIPTION_CPU_BRIDGE_WAIT_TIME))
+      DESCRIPTION_CPU_BRIDGE_WAIT_TIME)) ++ (if (jitCondition) createAstJitMetrics() else Map.empty)
 
   // Split out all the IsNotNulls from condition.
   private val (notNullPreds, _) = splitConjunctivePredicates(condition).partition {
@@ -1382,8 +1414,11 @@ case class GpuFilterExec(
     val numOutputBatches = gpuLongMetric(NUM_OUTPUT_BATCHES)
     val opTime = gpuLongMetric(OP_TIME_LEGACY)
     val rdd = child.executeColumnar()
-    val boundCondition = GpuBindReferences.bindGpuReferencesTiered(Seq(condition), child.output,
-      conf, allMetrics)
+    // Filter masks use the Project evaluator. Bind a single complete output before tiered CSE
+    // can hoist repeated divisions out of a short-circuiting predicate.
+    val mask = if (jitCondition) GpuAlias(condition, "filter_mask")() else condition
+    val boundCondition = GpuBindReferences.bindGpuReferencesTiered(Seq(mask), child.output,
+      conf, allMetrics, enableAstJit = jitCondition)
     // Mirrors GpuProjectExec: mapPartitionsWithIndex (not flatMap) so that
     // when a downstream coalesce/union wraps this RDD, our lambda fires once
     // per parent partition with that parent's index. GpuNondeterministic

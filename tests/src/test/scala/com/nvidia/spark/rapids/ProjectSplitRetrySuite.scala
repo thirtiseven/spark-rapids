@@ -18,8 +18,8 @@ package com.nvidia.spark.rapids
 
 import ai.rapids.cudf.ColumnVector
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
-import com.nvidia.spark.rapids.RapidsPluginImplicits.AutoCloseableProducingSeq
-import com.nvidia.spark.rapids.jni.{GpuSplitAndRetryOOM, RmmSpark}
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
+import com.nvidia.spark.rapids.jni.{GpuRetryOOM, GpuSplitAndRetryOOM, RmmSpark}
 
 import org.apache.spark.TaskContext
 import org.apache.spark.rdd.RDD
@@ -33,7 +33,7 @@ import org.apache.spark.sql.rapids.GpuAdd
 import org.apache.spark.sql.rapids.catalyst.expressions.GpuRand
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.rapids.metrics.source.MockTaskContext
-import org.apache.spark.sql.types.{DataType, IntegerType}
+import org.apache.spark.sql.types.{BooleanType, DataType, IntegerType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.util.TaskCompletionListener
 
@@ -143,6 +143,46 @@ class ProjectSplitRetrySuite extends RmmSparkRetrySuiteBase {
     val sb = newSpillable()
     inject
     body(sb)
+  }
+
+  test("CASE WHEN must preserve a retryable OOM merging the second THEN (#16068)") {
+    val thread = RmmSpark.getCurrentThreadId
+    val second = new GpuLiteral(2, IntegerType) {
+      override def hasSideEffects: Boolean = true
+      override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
+        closeOnExcept(super.columnarEval(batch)) { values =>
+          // The filtered THEN result dies after gather, just before calcCurrentValue's ifElse.
+          values.getBase.setEventHandler { (_, refs) =>
+            if (refs == 0) {
+              RmmSpark.forceRetryOOM(thread, 1, RmmSpark.OomInjectionType.GPU.ordinal, 0)
+            }
+          }
+          values
+        }
+      }
+    }
+    val first = GpuBoundReference(0, BooleanType, nullable = false)(NamedExpression.newExprId, "p")
+    val expr = GpuCaseWhen(Seq(first -> GpuLiteral(1), GpuLiteral(true) -> second))
+    val pred = GpuColumnVector.from(ColumnVector.fromBooleans(true, false), BooleanType)
+    withResource(new ColumnarBatch(Array(pred), 2)) { batch =>
+      val failure = try {
+        intercept[Throwable] {
+          withResource(expr.columnarEval(batch))(_ => ())
+        }
+      } finally {
+        RmmSpark.forceRetryOOM(thread, 0)
+      }
+      val refs = pred.getBase.getRefCount
+      // A double close of currentValue skips cleanup of the retained predicate.
+      if (refs == 2) pred.safeClose()
+      assertResult(1)(RmmSpark.getAndResetNumRetryThrow(1))
+      assert(failure.isInstanceOf[GpuRetryOOM] || (failure.isInstanceOf[IllegalStateException] &&
+        failure.getMessage.startsWith("Close called too many times") && refs == 2), failure)
+      pendingUntilFixed {
+        assert(failure.isInstanceOf[GpuRetryOOM], failure)
+        assertResult(1)(refs)
+      }
+    }
   }
 
   test("split-retry produces same output as a single-batch projection") {

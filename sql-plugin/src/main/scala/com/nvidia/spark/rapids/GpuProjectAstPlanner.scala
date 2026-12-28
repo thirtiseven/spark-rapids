@@ -329,10 +329,11 @@ private[rapids] object GpuProjectAstPlanner {
           backendWithin(child, backend).contains(backend)
       }
 
-    // Expressions that scope their children, such as lambdas, opt out of placement. CPU
-    // expressions, including the CPU side of a bridge, stay opaque.
+    // A regular conditional must see its original subtree, not earlier tier outputs for
+    // rows it never selects. CPU expressions and lambdas also stay opaque.
     private def canPlanChildren(expression: Expression): Boolean = expression match {
-      case gpu: GpuExpression => !gpu.disableTieredProjectCombine
+      case gpu: GpuExpression =>
+        !gpu.disableTieredProjectCombine && !GpuExpressionWithSideEffectUtils.guardsChildren(gpu)
       case _ => false
     }
 

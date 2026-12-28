@@ -19,6 +19,7 @@ package com.nvidia.spark.rapids
 import java.util.{ArrayDeque, IdentityHashMap}
 
 import scala.annotation.tailrec
+import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 
 import ai.rapids.cudf
@@ -27,6 +28,7 @@ import com.nvidia.spark.Retryable
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.AssertUtils.assertInTests
 import com.nvidia.spark.rapids.DataTypeUtils.hasOffset
+import com.nvidia.spark.rapids.GpuExpressionWithSideEffectUtils.{implicitlyGuardedInputs, needsGuard}
 import com.nvidia.spark.rapids.GpuMetric._
 import com.nvidia.spark.rapids.PreProjectSplitIterator.{KEY_NUM_PRE_SPLIT, PreSplitOutSizeEstimator}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
@@ -45,7 +47,8 @@ import org.apache.spark.sql.catalyst.util.{ArrayData, MapData}
 import org.apache.spark.sql.execution.{FilterExec, ProjectExec, SampleExec, SparkPlan}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuCreateArray, GpuCreateMap, GpuCreateNamedStruct, GpuPartitionwiseSampledRDD, GpuPoissonSampler}
-import org.apache.spark.sql.rapids.catalyst.expressions.GpuExpressionRetryable
+import org.apache.spark.sql.rapids.catalyst.expressions.{GpuEquivalentExpressions,
+  GpuExpressionEquals, GpuExpressionRetryable}
 import org.apache.spark.sql.rapids.execution.TrampolineUtil
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.{ColumnarBatch, ColumnVector}
@@ -61,13 +64,59 @@ class GpuProjectExecMeta(
   private def isTopLevelNullLiteral(expr: Expression): Boolean =
     GpuExpressionsUtils.extractGpuLit(expr).exists(_.value == null)
 
+  // Project codegen can lift x*x out of both "a + x*x" and "a - x*x" even if a is NULL.
+  // Ask Catalyst, not a use count: IF branches and Filter have different CSE rules.
+  private def eagerProjectChecks(projects: Seq[NamedExpression]): Seq[GpuExpression] = {
+    val guarded = projects.flatMap(_.flatMap(implicitlyGuardedInputs)).filter(needsGuard)
+    if (guarded.isEmpty) {
+      Seq.empty
+    } else {
+      val equivalents = new EquivalentExpressions
+      proj.projectList.foreach(equivalents.addExprTree(_))
+      val common = equivalents.getCommonSubexpressions
+      if (common.isEmpty) {
+        Seq.empty
+      } else {
+        val metas = new IdentityHashMap[Expression, BaseExprMeta[_]]()
+        def index(meta: BaseExprMeta[_]): Unit = {
+          metas.put(meta.wrapped.asInstanceOf[Expression], meta)
+          meta.childExprs.foreach(index)
+        }
+        childExprs.foreach(index)
+        val candidates = guarded.flatMap(_.collect {
+          case g: GpuExpression if g.deterministic => GpuExpressionEquals(g)
+        }).toSet
+        common.flatMap { e =>
+          Option(metas.get(e)).filter(_.canExprTreeBeReplaced).map(_.convertToGpu())
+        }.collect {
+          case g: GpuExpression if needsGuard(g) && candidates.contains(GpuExpressionEquals(g)) => g
+        }
+      }
+    }
+  }
+
   override def convertToGpu(): GpuExec = {
     // Force list to avoid recursive Java serialization of lazy list Seq implementation
     val gpuExprs = GpuNativeExpressionPlanner.wrapProjectList(
       childExprs.map(_.convertToGpu().asInstanceOf[NamedExpression]).toList, conf)
-    val gpuChild = childPlans.head.convertIfNeeded()
+    val child = childPlans.head.convertIfNeeded()
+    val checks = if (proj.conf.subexpressionEliminationEnabled) {
+      eagerProjectChecks(gpuExprs)
+    } else {
+      Seq.empty
+    }
+    // Keep this independent of GPU tiering: the CPU decision changes observable errors.
+    val (inputs, gpuChild) = if (checks.isEmpty) {
+      (gpuExprs, child)
+    } else {
+      val aliases = checks.zipWithIndex.map { case (e, i) => GpuAlias(e, s"eager_check_$i")() }
+      val refs = mutable.HashMap.empty[GpuExpressionEquals, Expression]
+      aliases.foreach(a => refs.put(GpuExpressionEquals(a.child), a.toAttribute))
+      val rewritten = gpuExprs.map(GpuEquivalentExpressions.replaceWithSemanticCommonRef(_, refs))
+      (rewritten, GpuProjectExec((child.output ++ aliases).toList, child)())
+    }
     val projectList = GpuProjectAstPlanner.wrapProjectOutputs(
-      gpuExprs, proj.conf, conf.isProjectAstEnabled, conf.isProjectAstJitEnabled)
+      inputs, proj.conf, conf.isProjectAstEnabled, conf.isProjectAstJitEnabled)
         .map(_.asInstanceOf[NamedExpression]).toList
     // Report original eligibility here and final backend selection after tiering. These outputs
     // run on the GPU either way, so NOT_ON_GPU does not report them.

@@ -148,6 +148,38 @@ class ProjectSplitRetrySuite extends RmmSparkRetrySuiteBase {
     body(sb)
   }
 
+  test("CASE WHEN preserves a retryable OOM merging the second THEN (#16068)") {
+    val thread = RmmSpark.getCurrentThreadId
+    val second = new GpuLiteral(2, IntegerType) {
+      override def hasSideEffects: Boolean = true
+      override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
+        closeOnExcept(super.columnarEval(batch)) { values =>
+          // The filtered result dies just after gather, before merging with the first THEN.
+          values.getBase.setEventHandler { (_, refs) =>
+            if (refs == 0) {
+              RmmSpark.forceRetryOOM(thread, 1, RmmSpark.OomInjectionType.GPU.ordinal, 0)
+            }
+          }
+          values
+        }
+      }
+    }
+    val first = GpuBoundReference(0, BooleanType, nullable = false)(NamedExpression.newExprId, "p")
+    val expr = GpuCaseWhen(Seq(first -> GpuLiteral(1), GpuLiteral(true) -> second))
+    val pred = GpuColumnVector.from(ColumnVector.fromBooleans(true, false), BooleanType)
+    withResource(new ColumnarBatch(Array(pred), 2)) { batch =>
+      try {
+        intercept[GpuRetryOOM] {
+          withResource(expr.columnarEval(batch))(_ => ())
+        }
+      } finally {
+        RmmSpark.forceRetryOOM(thread, 0)
+      }
+      assertResult(1)(RmmSpark.getAndResetNumRetryThrow(1))
+      assertResult(1)(pred.getBase.getRefCount)
+    }
+  }
+
   test("split-retry produces same output as a single-batch projection") {
     val out = withInjectedOOM {
       RmmSpark.forceSplitAndRetryOOM(RmmSpark.getCurrentThreadId, 1,

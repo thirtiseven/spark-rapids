@@ -28,8 +28,8 @@ import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, TypeCoercion}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, CaseWhen => CpuCaseWhen,
   ComplexTypeMergingExpression, Expression, If => CpuIf}
 import org.apache.spark.sql.rapids.{CudfBinaryComparison, GpuAbs, GpuAdd, GpuAnd, GpuBitwiseAnd,
-  GpuBitwiseNot, GpuBitwiseOr, GpuBitwiseXor, GpuEqualNullSafe, GpuMultiply, GpuNot, GpuOr,
-  GpuSubtract, GpuUnaryMinus}
+  GpuBitwiseNot, GpuBitwiseOr, GpuBitwiseXor, GpuDivModLike, GpuEqualNullSafe, GpuMultiply, GpuNot,
+  GpuOr, GpuSqrt, GpuSubtract, GpuUnaryMinus}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.UTF8String
@@ -41,18 +41,17 @@ object GpuExpressionWithSideEffectUtils {
   def needsGuard(expr: Expression): Boolean = expr match {
     case _: AttributeReference | _: GpuBoundReference => false
     case lit: GpuLiteral => lit.hasSideEffects
-    case _: GpuAlias | _: GpuIsNull | _: GpuIsNotNull | _: GpuNot |
+    case _: GpuAlias | _: GpuIsNull | _: GpuIsNotNull | _: GpuNot | _: GpuSqrt |
          _: CudfBinaryComparison | _: GpuAnd | _: GpuOr |
          _: GpuIf | _: GpuCaseWhen | _: GpuCoalesce | _: GpuNaNvl | _: GpuAtLeastNNonNulls |
          _: GpuBitwiseAnd | _: GpuBitwiseOr | _: GpuBitwiseXor | _: GpuBitwiseNot =>
       expr.children.exists(needsGuard)
     case GpuAdd(_, _, false) | GpuSubtract(_, _, false) | GpuMultiply(_, _, false) |
          GpuUnaryMinus(_, false) | GpuAbs(_, false) =>
-      expr.dataType match {
-        case ByteType | ShortType | IntegerType | LongType | FloatType | DoubleType =>
-          expr.children.exists(needsGuard)
+      expr.children.exists(needsGuard) || (expr.dataType match {
+        case ByteType | ShortType | IntegerType | LongType | FloatType | DoubleType => false
         case _ => true // Interval arithmetic can throw even without ANSI.
-      }
+      })
     case _ => true
   }
 
@@ -62,8 +61,24 @@ object GpuExpressionWithSideEffectUtils {
     case _: GpuEqualNullSafe => false
     case _: CudfBinaryComparison | _: GpuAdd | _: GpuSubtract | _: GpuMultiply |
          _: GpuBitwiseAnd | _: GpuBitwiseOr | _: GpuBitwiseXor =>
-      !expr.dataType.isInstanceOf[DecimalType] && expr.left.nullable && needsGuard(expr.right)
+      // Intermediate CSE aliases can still be unresolved during scoped planning.
+      needsGuard(expr.right) && (!expr.childrenResolved ||
+        (expr.left.nullable && !expr.dataType.isInstanceOf[DecimalType]))
     case _ => false
+  }
+
+  // Unlike IF/CASE/COALESCE, these scopes aren't necessarily respected by Spark Project CSE.
+  def implicitlyGuardedInputs(expr: Expression): Seq[Expression] = expr match {
+    case d: GpuDivModLike => Seq(d.left)
+    case c: GpuAtLeastNNonNulls => c.children.drop(c.n)
+    case _: GpuAnd | _: GpuOr | _: GpuNaNvl => expr.children.tail
+    case b: GpuBinaryExpression if guardNullLeft(b) => Seq(b.right)
+    case _ => Nil
+  }
+
+  def guardsChildren(expr: Expression): Boolean = expr match {
+    case _: GpuIf | _: GpuCaseWhen | _: GpuCoalesce => expr.children.tail.exists(needsGuard)
+    case _ => implicitlyGuardedInputs(expr).exists(needsGuard)
   }
 
   /**
@@ -425,7 +440,8 @@ case class GpuCaseWhen(
     }
 
     def updateValue(selected: ColumnVector, expr: Expression): Unit = {
-      val value = if (needsGuard(expr)) {
+      val guarded = needsGuard(expr)
+      val value = if (guarded) {
         evalOnSelectedRows(batch, selected, expr)
       } else {
         expr.columnarEvalAny(batch)
@@ -433,6 +449,8 @@ case class GpuCaseWhen(
       val next = withResourceIfAllowed(value) { v =>
         result match {
           case Some(prev) => select(selected, v, prev)
+          // Gather already put nulls in all unselected rows.
+          case None if guarded => v.asInstanceOf[GpuColumnVector].incRefCount()
           case None => withResource(GpuScalar(null, dataType))(select(selected, v, _))
         }
       }

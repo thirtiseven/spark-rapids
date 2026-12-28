@@ -25,13 +25,23 @@ import com.nvidia.spark.rapids.jni.CaseWhen
 import com.nvidia.spark.rapids.shims.ShimExpression
 
 import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, TypeCoercion}
-import org.apache.spark.sql.catalyst.expressions.{CaseWhen => CpuCaseWhen,
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, CaseWhen => CpuCaseWhen,
   ComplexTypeMergingExpression, Expression, If => CpuIf}
+import org.apache.spark.sql.rapids.{CudfBinaryComparison, GpuAnd, GpuNot, GpuOr}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.UTF8String
 
 object GpuExpressionWithSideEffectUtils {
+
+  // Only speculate on a skipped row if the entire subtree is known to be safe. In
+  // particular, absence of a hasSideEffects override is not proof of safety.
+  def needsGuard(expr: Expression): Boolean = expr match {
+    case _: AttributeReference | _: GpuBoundReference | _: GpuLiteral => false
+    case _: GpuAlias | _: GpuIsNull | _: GpuIsNotNull | _: GpuNot |
+         _: CudfBinaryComparison | _: GpuAnd | _: GpuOr => expr.children.exists(needsGuard)
+    case _ => true
+  }
 
   /**
    * Returns true only if all rows are true. Nulls are considered false.
@@ -206,8 +216,8 @@ case class GpuIf(
 
     val gpuTrueExpr = trueExpr.asInstanceOf[GpuExpression]
     val gpuFalseExpr = falseExpr.asInstanceOf[GpuExpression]
-    val trueExprHasSideEffects = gpuTrueExpr.hasSideEffects
-    val falseExprHasSideEffects = gpuFalseExpr.hasSideEffects
+    val trueExprHasSideEffects = needsGuard(gpuTrueExpr)
+    val falseExprHasSideEffects = needsGuard(gpuFalseExpr)
 
     withResource(predicateExpr.columnarEval(batch)) { pred =>
       // It is unlikely that pred is all true or all false, and in many cases it is as expensive

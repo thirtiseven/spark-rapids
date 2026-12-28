@@ -56,25 +56,22 @@ case class GpuCoalesce(children: Seq[Expression]) extends GpuExpression
 
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
     val it = children.iterator
-    var result = it.next().columnarEval(batch)
-    try {
-      while (it.hasNext && result.hasNull) {
+    withResource(new CloseableHolder(it.next().columnarEval(batch))) { result =>
+      while (it.hasNext && result.get.hasNull) {
         val expr = it.next()
         val fallback = if (needsGuard(expr)) {
-          withResource(result.getBase.isNull)(evalOnSelectedRows(batch, _, expr))
+          withResource(result.get.getBase.isNull)(evalOnSelectedRows(batch, _, expr))
         } else {
           expr.columnarEvalAny(batch)
         }
         val merged = withResourceIfAllowed(fallback) {
-          case data: GpuColumnVector => GpuNvl(result.getBase, data.getBase)
-          case scalar: GpuScalar => GpuNvl(result.getBase, scalar.getBase)
+          case data: GpuColumnVector => GpuNvl(result.get.getBase, data.getBase)
+          case scalar: GpuScalar => GpuNvl(result.get.getBase, scalar.getBase)
           case other => throw new IllegalStateException(s"Unexpected COALESCE input $other")
         }
-        withResource(result) { _ => result = GpuColumnVector.from(merged, dataType) }
+        result.setAndCloseOld(GpuColumnVector.from(merged, dataType))
       }
-      result.incRefCount()
-    } finally {
-      result.safeClose()
+      result.get.incRefCount()
     }
   }
 
@@ -165,6 +162,15 @@ case class GpuAtLeastNNonNulls(
   override def foldable: Boolean = exprs.forall(_.foldable)
   override def toString: String = s"GpuAtLeastNNulls(n, ${children.mkString(",")})"
   override def children: Seq[Expression] = exprs
+
+  private def isPresent(col: GpuColumnVector): ColumnVector = col.dataType() match {
+    case FloatType | DoubleType =>
+      withResource(col.getBase.isNotNull) { valid =>
+        withResource(col.getBase.isNotNan)(valid.and(_))
+      }
+    case _ => col.getBase.isNotNull
+  }
+
   /**
    * Returns the result of evaluating this expression on the entire
    * `ColumnarBatch`. The result of calling this may be a single [[GpuColumnVector]] or a scalar
@@ -178,32 +184,24 @@ case class GpuAtLeastNNonNulls(
    * temporary value.
    */
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
-    withResource(Scalar.fromInt(n)) { threshold =>
-      var count = withResource(Scalar.fromInt(0))(ColumnVector.fromScalar(_, batch.numRows()))
-      try {
-        exprs.iterator.zipWithIndex.filter(_ => n > 0).foreach { case (expr, index) =>
-          // No row can have reached the threshold before the first n children.
-          val value = if (index >= n && needsGuard(expr)) {
-            withResource(count.lessThan(threshold))(evalOnSelectedRows(batch, _, expr))
-          } else {
-            expr.columnarEval(batch)
-          }
-          val next = withResource(value) { col =>
-            withResource(col.getBase.isNotNull) { valid =>
-              col.dataType() match {
-                case FloatType | DoubleType =>
-                  withResource(col.getBase.isNotNan) { notNan =>
-                    withResource(valid.and(notNan))(count.add(_, DType.INT32))
-                  }
-                case _ => count.add(valid, DType.INT32)
-              }
+    if (n <= 0) {
+      withResource(Scalar.fromBool(true))(GpuColumnVector.from(_, batch.numRows(), dataType))
+    } else {
+      withResource(Scalar.fromInt(n)) { threshold =>
+        val zero = withResource(Scalar.fromInt(0))(ColumnVector.fromScalar(_, batch.numRows()))
+        withResource(new CloseableHolder(zero)) { count =>
+          exprs.iterator.zipWithIndex.foreach { case (expr, index) =>
+            // No row can have reached the threshold before the first n children.
+            val value = if (index >= n && needsGuard(expr)) {
+              withResource(count.get.lessThan(threshold))(evalOnSelectedRows(batch, _, expr))
+            } else {
+              expr.columnarEval(batch)
             }
+            val present = withResource(value)(isPresent)
+            count.setAndCloseOld(withResource(present)(count.get.add(_, DType.INT32)))
           }
-          withResource(count) { _ => count = next }
+          GpuColumnVector.from(count.get.greaterOrEqualTo(threshold), dataType)
         }
-        GpuColumnVector.from(count.greaterOrEqualTo(threshold), dataType)
-      } finally {
-        count.safeClose()
       }
     }
   }

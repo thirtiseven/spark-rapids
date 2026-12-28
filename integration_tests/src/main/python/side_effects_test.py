@@ -82,15 +82,18 @@ def test_legacy_zero_skips_dividend():
 
 
 @pytest.mark.parametrize('tiered', ['true', 'false'])
+@pytest.mark.parametrize('native', ['true', 'false'])
 @pytest.mark.parametrize('outputs', [
     ['a + x * x', 'a - x * x'],
     ['a IS NOT NULL AND x * x > 0 AND x * x < 10'],
 ])
-def test_project_eager_cse(tiered, outputs):
+def test_project_eager_cse(tiered, native, outputs):
     def project(spark):
         return _rows(spark, 'a int, x int', [(None, 48000), (2, 3)]).selectExpr(*outputs)
 
-    conf = {**ansi_enabled_conf, 'spark.rapids.sql.tiered.project.enabled': tiered}
+    conf = {**ansi_enabled_conf, 'spark.rapids.sql.tiered.project.enabled': tiered,
+            'spark.rapids.sql.expression.native.enabled': native,
+            'spark.sql.subexpressionElimination.skipForShortcutExpr': 'false'}
     assert_gpu_and_cpu_are_equal_collect(
         project, conf={**conf, 'spark.sql.subexpressionElimination.enabled': 'false'})
     # Spark Project (unlike Filter) can compute the common x*x before the null check.

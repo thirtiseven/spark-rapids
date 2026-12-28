@@ -87,7 +87,11 @@ class GpuProjectExecMeta(
           case g: GpuExpression if g.deterministic => GpuExpressionEquals(g)
         }).toSet
         common.flatMap { e =>
-          Option(metas.get(e)).filter(_.canExprTreeBeReplaced).map(_.convertToGpu())
+          // Match the same tree as wrapProjectList. Replacing just the child of a native
+          // wrapper would put an AttributeReference in a slot requiring a GpuExpression.
+          Option(metas.get(e)).filter(_.canExprTreeBeReplaced).map { meta =>
+            GpuNativeExpressionPlanner.wrapExpression(meta.convertToGpu(), conf)
+          }
         }.collect {
           case g: GpuExpression if needsGuard(g) && candidates.contains(GpuExpressionEquals(g)) => g
         }

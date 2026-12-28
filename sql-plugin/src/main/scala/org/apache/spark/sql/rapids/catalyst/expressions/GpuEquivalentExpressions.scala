@@ -22,13 +22,15 @@ package org.apache.spark.sql.rapids.catalyst.expressions
 import scala.annotation.tailrec
 import scala.collection.mutable
 
-import com.nvidia.spark.rapids.{GpuAlias, GpuCaseWhen, GpuCoalesce, GpuCpuBridgeExpression, GpuExpression, GpuIf, GpuLeafExpression, GpuScopedTieredProject, GpuUnevaluable, RapidsConf}
+import com.nvidia.spark.rapids.{GpuAlias, GpuAtLeastNNonNulls, GpuBinaryExpression, GpuCaseWhen,
+  GpuCoalesce, GpuCpuBridgeExpression, GpuExpression, GpuExpressionWithSideEffectUtils, GpuIf,
+  GpuLeafExpression, GpuNaNvl, GpuScopedTieredProject, GpuUnevaluable, RapidsConf}
 
 import org.apache.spark.TaskContext
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSeq, AttributeSet, Expression, LeafExpression, PlanExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.{GpuAnd, GpuOr}
+import org.apache.spark.sql.rapids.{GpuAnd, GpuDivModLike, GpuOr}
 
 /**
  * This class is used to compute equality of (sub)expression trees. Expressions can be added
@@ -254,7 +256,7 @@ class GpuEquivalentExpressions {
         i.children
       }
     case c: GpuCaseWhen =>
-      if (c.hasSideEffects) {
+      if (hasSideEffects(c)) {
         c.children.head :: Nil
       } else {
         c.children
@@ -265,6 +267,11 @@ class GpuEquivalentExpressions {
       } else {
         c.children
       }
+    case c: GpuNaNvl if hasSideEffects(c.right) => Seq(c.left)
+    case c: GpuAtLeastNNonNulls => c.children.take(c.n)
+    case d: GpuDivModLike if hasSideEffects(d.left) => Seq(d.right)
+    case b: GpuBinaryExpression if GpuExpressionWithSideEffectUtils.guardNullLeft(b) =>
+      Seq(b.left)
     case other => other.children
   }
 
@@ -294,7 +301,7 @@ class GpuEquivalentExpressions {
         Nil
       }
     case c: GpuCaseWhen =>
-      if (c.hasSideEffects) {
+      if (hasSideEffects(c)) {
         // For case-when predicates and values are checked separately
         // This is because the first predicate is guaranteed to execute,
         // but we are not guaranteed to have the first value run. Also
@@ -584,11 +591,8 @@ object GpuEquivalentExpressions {
     recurseUpdateTiers(expressionTiers, Seq.empty, substitutionMap, 0)
   }
 
-  private def hasSideEffects(expr: Expression): Boolean = expr match {
-    case gpu: GpuExpression => gpu.hasSideEffects
-    case _: AttributeReference => false
-    case _ => true
-  }
+  private def hasSideEffects(expr: Expression): Boolean =
+    GpuExpressionWithSideEffectUtils.needsGuard(expr)
 
   private def shouldSkipTraversal(expr: Expression): Boolean = {
     expr.isInstanceOf[LeafExpression] ||

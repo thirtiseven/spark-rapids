@@ -742,6 +742,31 @@ trait GpuDivModLike extends CudfBinaryArithmetic {
 
   import GpuDivModLike._
 
+  // Spark evaluates the divisor first. A zero skips the dividend only in legacy mode:
+  // in ANSI mode NULL / 0 is NULL, but a non-null dividend must raise DIVIDE_BY_ZERO.
+  private lazy val guardDividend = (right.nullable || !failOnError) &&
+    !right.dataType.isInstanceOf[DecimalType] && GpuExpressionWithSideEffectUtils.needsGuard(left)
+
+  override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
+    if (!guardDividend) {
+      super.columnarEval(batch)
+    } else {
+      withResource(right.columnarEval(batch)) { rhs =>
+        val selected = if (failOnError) {
+          rhs.getBase.isNotNull
+        } else {
+          withResource(makeZeroScalar(rhs.getBase.getType))(rhs.getBase.notEqualTo(_))
+        }
+        val dividend = withResource(selected) { mask =>
+          GpuExpressionWithSideEffectUtils.evalOnSelectedRows(batch, mask, left)
+        }
+        withResource(dividend) { lhs =>
+          GpuColumnVector.from(doColumnar(lhs, rhs), dataType)
+        }
+      }
+    }
+  }
+
   override def doColumnar(lhs: GpuColumnVector, rhs: GpuColumnVector): ColumnVector = {
     if (failOnError) {
       // Throw out a "divByZeroError" only when the row in "rhs" is zero and the

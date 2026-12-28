@@ -16,10 +16,9 @@
 
 package com.nvidia.spark.rapids
 
-import scala.collection.mutable
-
 import ai.rapids.cudf.{ast, ColumnVector, DType, Scalar}
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{withResource, withResourceIfAllowed}
+import com.nvidia.spark.rapids.GpuExpressionWithSideEffectUtils.{evalOnSelectedRows, needsGuard}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.shims.ShimExpression
 
@@ -56,61 +55,26 @@ case class GpuCoalesce(children: Seq[Expression]) extends GpuExpression
     with ShimExpression with ComplexTypeMergingExpression {
 
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
-    // runningResult has precedence over runningScalar
-    var runningResult: ColumnVector = null
-    var runningScalar: GpuScalar = null
+    val it = children.iterator
+    var result = it.next().columnarEval(batch)
     try {
-      children.reverse.foreach(expr => {
-        expr.columnarEvalAny(batch) match {
-          case data: GpuColumnVector =>
-            try {
-              if (runningResult != null) {
-                val tmp = GpuNvl(data.getBase, runningResult)
-                runningResult.close()
-                runningResult = tmp
-              } else if (runningScalar != null) {
-                runningResult = GpuNvl(data.getBase, runningScalar.getBase)
-              } else {
-                // They are both null
-                runningResult = data.getBase.incRefCount()
-              }
-            } finally {
-              data.close()
-            }
-          case s: GpuScalar =>
-            // scalar now takes over
-            if (runningResult != null) {
-              runningResult.close()
-              runningResult = null
-            }
-
-            if (runningScalar != null) {
-              runningScalar.close()
-              runningScalar = null
-            }
-            runningScalar = s
-          case null => // NOOP does not matter the current state is unchanged
-          case u => throw new IllegalStateException(s"Unexpected data type ${u.getClass}")
+      while (it.hasNext && result.hasNull) {
+        val expr = it.next()
+        val fallback = if (needsGuard(expr)) {
+          withResource(result.getBase.isNull)(evalOnSelectedRows(batch, _, expr))
+        } else {
+          expr.columnarEvalAny(batch)
         }
-      })
-
-      val res = if (runningResult != null) {
-        GpuColumnVector.from(runningResult.incRefCount(), dataType)
-      } else if (runningScalar != null) {
-        // Wrap it as a GpuScalar instead of pulling data out of GPU.
-        runningScalar.incRefCount
-      } else {
-        // null is not welcome, so use a null scalar instead
-        GpuScalar(null, dataType)
+        val merged = withResourceIfAllowed(fallback) {
+          case data: GpuColumnVector => GpuNvl(result.getBase, data.getBase)
+          case scalar: GpuScalar => GpuNvl(result.getBase, scalar.getBase)
+          case other => throw new IllegalStateException(s"Unexpected COALESCE input $other")
+        }
+        withResource(result) { _ => result = GpuColumnVector.from(merged, dataType) }
       }
-      GpuExpressionsUtils.resolveColumnVector(res, batch.numRows())
+      result.incRefCount()
     } finally {
-      if (runningResult != null) {
-        runningResult.close()
-      }
-      if (runningScalar != null) {
-        runningScalar.close()
-      }
+      result.safeClose()
     }
   }
 
@@ -214,82 +178,52 @@ case class GpuAtLeastNNonNulls(
    * temporary value.
    */
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
-    val nonNullNanCounts : mutable.Queue[ColumnVector] = new mutable.Queue[ColumnVector]()
-    try {
-      exprs.foreach { expr =>
-        var cv: ColumnVector = null
-        var notNullVector: ColumnVector = null
-        var notNanVector: ColumnVector = null
-        var nanAndNullVector: ColumnVector = null
-        try {
-          cv = expr.columnarEval(batch).getBase
-          notNullVector = cv.isNotNull
-          if (cv.getType == DType.FLOAT32 || cv.getType == DType.FLOAT64) {
-            notNanVector = cv.isNotNan
-            nanAndNullVector = notNanVector.and(notNullVector)
-            nonNullNanCounts.enqueue(nanAndNullVector.castTo(DType.INT32))
-          } else {
-            nonNullNanCounts.enqueue(notNullVector.castTo(DType.INT32))
-          }
-        } finally {
-          if (cv != null) {
-            cv.close()
-          }
-          if (notNullVector != null) {
-            notNullVector.close()
-          }
-          if (notNanVector != null) {
-            notNanVector.close()
-          }
-          if (nanAndNullVector != null) {
-            nanAndNullVector.close()
-          }
-        }
-      }
-      getFilterVector(nonNullNanCounts)
-    } finally {
-      nonNullNanCounts.safeClose()
-    }
-  }
-
-  private def getFilterVector(nonNullNanCounts: mutable.Queue[ColumnVector]): GpuColumnVector = {
-    var ret : GpuColumnVector = null
-    var scalar : Scalar = null
-    try {
-      addColumnVectorsQ(nonNullNanCounts)
-      scalar = Scalar.fromInt(n)
-      if (nonNullNanCounts.nonEmpty) {
-        ret = GpuColumnVector.from(nonNullNanCounts.head.greaterOrEqualTo(scalar), dataType)
-      }
-    } finally {
-      if (scalar != null) {
-        scalar.close()
-      }
-    }
-    ret
-  }
-
-  private def addColumnVectorsQ(columnVectors : mutable.Queue[ColumnVector]) : Unit = {
-    var firstCol: ColumnVector = null
-    var secondCol: ColumnVector = null
-    while (columnVectors.size > 1) {
+    withResource(Scalar.fromInt(n)) { threshold =>
+      var count = withResource(Scalar.fromInt(0))(ColumnVector.fromScalar(_, batch.numRows()))
       try {
-        firstCol = columnVectors.dequeue()
-        secondCol = columnVectors.dequeue()
-        columnVectors.enqueue(firstCol.add(secondCol))
+        exprs.iterator.zipWithIndex.filter(_ => n > 0).foreach { case (expr, index) =>
+          // No row can have reached the threshold before the first n children.
+          val value = if (index >= n && needsGuard(expr)) {
+            withResource(count.lessThan(threshold))(evalOnSelectedRows(batch, _, expr))
+          } else {
+            expr.columnarEval(batch)
+          }
+          val next = withResource(value) { col =>
+            withResource(col.getBase.isNotNull) { valid =>
+              col.dataType() match {
+                case FloatType | DoubleType =>
+                  withResource(col.getBase.isNotNan) { notNan =>
+                    withResource(valid.and(notNan))(count.add(_, DType.INT32))
+                  }
+                case _ => count.add(valid, DType.INT32)
+              }
+            }
+          }
+          withResource(count) { _ => count = next }
+        }
+        GpuColumnVector.from(count.greaterOrEqualTo(threshold), dataType)
       } finally {
-        if (firstCol != null) {
-          firstCol.close()
-        }
-        if (secondCol != null) {
-          secondCol.close()
-        }
+        count.safeClose()
       }
     }
   }
 }
 
 case class GpuNaNvl(left: Expression, right: Expression) extends GpuBinaryExpression {
+  override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
+    if (needsGuard(right)) {
+      withResource(left.columnarEval(batch)) { lhs =>
+        withResource(lhs.getBase.isNan) { selected =>
+          withResource(evalOnSelectedRows(batch, selected, right)) { rhs =>
+            GpuColumnVector.from(doColumnar(lhs, rhs), dataType)
+          }
+        }
+      }
+    } else {
+      super.columnarEval(batch)
+    }
+  }
+
   override def doColumnar(lhs: GpuColumnVector, rhs: GpuColumnVector): ColumnVector = {
     val lhsBase = lhs.getBase
     // By definition null is not nan

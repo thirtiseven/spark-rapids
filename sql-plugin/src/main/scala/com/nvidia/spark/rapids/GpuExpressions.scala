@@ -398,9 +398,21 @@ trait GpuBinaryExpression extends ShimBinaryExpression with GpuExpression {
   def doColumnar(lhs: GpuColumnVector, rhs: GpuScalar): ColumnVector
   def doColumnar(numRows: Int, lhs: GpuScalar, rhs: GpuScalar): ColumnVector
 
+  private lazy val guardNullLeft = GpuExpressionWithSideEffectUtils.guardNullLeft(this)
+
+  private def evalRight(batch: ColumnarBatch, lhs: Any): Any = lhs match {
+    case col: GpuColumnVector if guardNullLeft && col.hasNull =>
+      withResource(col.getBase.isNotNull) { selected =>
+        GpuExpressionWithSideEffectUtils.evalOnSelectedRows(batch, selected, right)
+      }
+    case scalar: GpuScalar if guardNullLeft && !scalar.isValid =>
+      GpuScalar(null, right.dataType)
+    case _ => right.columnarEvalAny(batch)
+  }
+
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
     withResourceIfAllowed(left.columnarEvalAny(batch)) { lhs =>
-      withResourceIfAllowed(right.columnarEvalAny(batch)) { rhs =>
+      withResourceIfAllowed(evalRight(batch, lhs)) { rhs =>
         (lhs, rhs) match {
           case (l: GpuColumnVector, r: GpuColumnVector) =>
             GpuColumnVector.from(doColumnar(l, r), dataType)

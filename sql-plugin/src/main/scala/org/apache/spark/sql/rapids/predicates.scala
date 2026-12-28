@@ -20,6 +20,7 @@ import ai.rapids.cudf._
 import ai.rapids.cudf.ast.BinaryOperator
 import com.nvidia.spark.rapids._
 import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.shims.NullIntolerantShim
 
 import org.apache.spark.sql.catalyst.analysis.TypeCheckResult
@@ -64,49 +65,26 @@ abstract class CudfBinaryPredicateWithSideEffect extends CudfBinaryOperator with
   def applyShortCircuit(col: GpuColumnVector): GpuColumnVector =
     shortCircuitWithBool(col, shortCircuitVal)
 
-  /**
-   * When computing logical expressions on the CPU, the true and false
-   * expressions are evaluated lazily, meaning that the RHS expression
-   * of logical-AND is not evaluated when LHS is False. For logical-OR,
-   * RHS is not evaluated when LHS is True.
-   * This is important in the case where the expressions can have
-   * side-effects, such as throwing exceptions for invalid inputs.
-   *
-   * This method performs lazy evaluation on the GPU by first filtering
-   * the input batch where the LHS predicate is True.
-   * The RHS predicate is evaluated against these batches and then the
-   * results are combined back into a single batch using the gather
-   * algorithm.
-   */
+  // Both operators need the RHS for NULL left operands. Only FALSE short-circuits
+  // AND and only TRUE short-circuits OR.
   def columnarEvalWithSideEffects(batch: ColumnarBatch): GpuColumnVector = {
-    val leftExpr = left.asInstanceOf[GpuExpression]
-    withResource(leftExpr.columnarEval(batch)) { lhsBool =>
+    withResource(left.columnarEval(batch)) { lhsBool =>
       if (shouldShortCircuit(lhsBool)) {
         applyShortCircuit(lhsBool)
       } else {
-        val rightExpr = right.asInstanceOf[GpuExpression]
-        val colTypes = GpuColumnVector.extractTypes(batch)
-        // Process the LHS. It may imply replacing null values (if any) with true.
-        withResource(processLHS(lhsBool.getBase)) { lhsNoNulls =>
-          val rEval = withResource(GpuColumnVector.filter(batch, colTypes, lhsNoNulls)) {
-            leftTrueBatch => rightExpr.columnarEval(leftTrueBatch)
-          }
-          withResource(rEval) { rEval =>
-            withResource(gather(lhsNoNulls, rEval)) { combinedVector =>
-              GpuColumnVector.from(
-                doColumnar(lhsBool, GpuColumnVector.from(combinedVector, dataType)),
-                dataType)
-            }
+        withResource(processLHS(lhsBool.getBase)) { selected =>
+          withResource(evalOnSelectedRows(batch, selected, right)) { rhs =>
+            GpuColumnVector.from(doColumnar(lhsBool, rhs), dataType)
           }
         }
       }
     }
   }
 
-  override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
-    val rightExpr = right.asInstanceOf[GpuExpression]
+  private lazy val guardRight = needsGuard(right)
 
-    if (rightExpr.hasSideEffects) {
+  override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
+    if (guardRight) {
       columnarEvalWithSideEffects(batch)
     } else {
       super.columnarEval(batch)

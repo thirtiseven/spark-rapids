@@ -27,7 +27,9 @@ import com.nvidia.spark.rapids.shims.ShimExpression
 import org.apache.spark.sql.catalyst.analysis.{TypeCheckResult, TypeCoercion}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, CaseWhen => CpuCaseWhen,
   ComplexTypeMergingExpression, Expression, If => CpuIf}
-import org.apache.spark.sql.rapids.{CudfBinaryComparison, GpuAnd, GpuNot, GpuOr}
+import org.apache.spark.sql.rapids.{CudfBinaryComparison, GpuAbs, GpuAdd, GpuAnd, GpuBitwiseAnd,
+  GpuBitwiseNot, GpuBitwiseOr, GpuBitwiseXor, GpuEqualNullSafe, GpuMultiply, GpuNot, GpuOr,
+  GpuSubtract, GpuUnaryMinus}
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.UTF8String
@@ -37,10 +39,54 @@ object GpuExpressionWithSideEffectUtils {
   // Only speculate on a skipped row if the entire subtree is known to be safe. In
   // particular, absence of a hasSideEffects override is not proof of safety.
   def needsGuard(expr: Expression): Boolean = expr match {
-    case _: AttributeReference | _: GpuBoundReference | _: GpuLiteral => false
+    case _: AttributeReference | _: GpuBoundReference => false
+    case lit: GpuLiteral => lit.hasSideEffects
     case _: GpuAlias | _: GpuIsNull | _: GpuIsNotNull | _: GpuNot |
-         _: CudfBinaryComparison | _: GpuAnd | _: GpuOr => expr.children.exists(needsGuard)
+         _: CudfBinaryComparison | _: GpuAnd | _: GpuOr |
+         _: GpuIf | _: GpuCaseWhen | _: GpuCoalesce | _: GpuNaNvl | _: GpuAtLeastNNonNulls |
+         _: GpuBitwiseAnd | _: GpuBitwiseOr | _: GpuBitwiseXor | _: GpuBitwiseNot =>
+      expr.children.exists(needsGuard)
+    case GpuAdd(_, _, false) | GpuSubtract(_, _, false) | GpuMultiply(_, _, false) |
+         GpuUnaryMinus(_, false) | GpuAbs(_, false) =>
+      expr.dataType match {
+        case ByteType | ShortType | IntegerType | LongType | FloatType | DoubleType =>
+          expr.children.exists(needsGuard)
+        case _ => true // Interval arithmetic can throw even without ANSI.
+      }
     case _ => true
+  }
+
+  // Opt in only operators that actually use Spark's left-to-right nullSafeEval contract.
+  // NullIntolerant alone doesn't imply evaluation order (e.g. DivModLike, EqualNullSafe).
+  def guardNullLeft(expr: GpuBinaryExpression): Boolean = expr match {
+    case _: GpuEqualNullSafe => false
+    case _: CudfBinaryComparison | _: GpuAdd | _: GpuSubtract | _: GpuMultiply |
+         _: GpuBitwiseAnd | _: GpuBitwiseOr | _: GpuBitwiseXor =>
+      !expr.dataType.isInstanceOf[DecimalType] && expr.left.nullable && needsGuard(expr.right)
+    case _ => false
+  }
+
+  /**
+   * Evaluate in input order on TRUE rows only. Return a full-length column with nulls
+   * everywhere else. In particular, never invoke a throwing scalar on an empty selection.
+   * The caller retains both the batch and the selection.
+   */
+  def evalOnSelectedRows(
+      batch: ColumnarBatch,
+      selected: ColumnVector,
+      expr: Expression): GpuColumnVector = {
+    val types = GpuColumnVector.extractTypes(batch)
+    withResource(GpuColumnVector.filter(batch, types, selected)) { filtered =>
+      if (filtered.numRows() == 0) {
+        GpuColumnVector.fromNull(batch.numRows(), expr.dataType)
+      } else if (filtered.numRows() == batch.numRows()) {
+        expr.columnarEval(batch)
+      } else {
+        withResource(expr.columnarEval(filtered)) { values =>
+          GpuColumnVector.from(gather(selected, values), expr.dataType)
+        }
+      }
+    }
   }
 
   /**
@@ -156,6 +202,17 @@ object GpuExpressionWithSideEffectUtils {
 trait GpuConditionalExpression extends ComplexTypeMergingExpression with GpuExpression
   with ShimExpression {
 
+  protected def select(pred: ColumnVector, t: Any, f: Any): GpuColumnVector = {
+    val result = (t, f) match {
+      case (l: GpuColumnVector, r: GpuColumnVector) => pred.ifElse(l.getBase, r.getBase)
+      case (l: GpuScalar, r: GpuColumnVector) => pred.ifElse(l.getBase, r.getBase)
+      case (l: GpuColumnVector, r: GpuScalar) => pred.ifElse(l.getBase, r.getBase)
+      case (l: GpuScalar, r: GpuScalar) => pred.ifElse(l.getBase, r.getBase)
+      case _ => throw new IllegalStateException(s"Unexpected conditional inputs ($t, $f)")
+    }
+    GpuColumnVector.from(result, dataType)
+  }
+
   protected def computeIfElse(
       batch: ColumnarBatch,
       predExpr: Expression,
@@ -164,20 +221,7 @@ trait GpuConditionalExpression extends ComplexTypeMergingExpression with GpuExpr
     withResourceIfAllowed(falseValue) { falseRet =>
       withResource(predExpr.columnarEval(batch)) { pred =>
         withResourceIfAllowed(trueExpr.columnarEvalAny(batch)) { trueRet =>
-          val finalRet = (trueRet, falseRet) match {
-            case (t: GpuColumnVector, f: GpuColumnVector) =>
-              pred.getBase.ifElse(t.getBase, f.getBase)
-            case (t: GpuScalar, f: GpuColumnVector) =>
-              pred.getBase.ifElse(t.getBase, f.getBase)
-            case (t: GpuColumnVector, f: GpuScalar) =>
-              pred.getBase.ifElse(t.getBase, f.getBase)
-            case (t: GpuScalar, f: GpuScalar) =>
-              pred.getBase.ifElse(t.getBase, f.getBase)
-            case (t, f) =>
-              throw new IllegalStateException(s"Unexpected inputs" +
-                s" ($t: ${t.getClass}, $f: ${f.getClass})")
-          }
-          GpuColumnVector.from(finalRet, dataType)
+          select(pred.getBase, trueRet, falseRet)
         }
       }
     }
@@ -212,102 +256,36 @@ case class GpuIf(
     }
   }
 
+  private lazy val guardTrue = needsGuard(trueExpr)
+  private lazy val guardFalse = needsGuard(falseExpr)
+
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
-
-    val gpuTrueExpr = trueExpr.asInstanceOf[GpuExpression]
-    val gpuFalseExpr = falseExpr.asInstanceOf[GpuExpression]
-    val trueExprHasSideEffects = needsGuard(gpuTrueExpr)
-    val falseExprHasSideEffects = needsGuard(gpuFalseExpr)
-
     withResource(predicateExpr.columnarEval(batch)) { pred =>
       // It is unlikely that pred is all true or all false, and in many cases it is as expensive
       // to calculate isAllTrue as it would be to calculate the expression so only do it when
       // it would help with side effect processing, because that is very expensive to do.
-      if (falseExprHasSideEffects && isAllTrue(pred)) {
+      if (batch.numRows() == 0) {
+        GpuColumnVector.fromNull(0, dataType)
+      } else if (guardFalse && isAllTrue(pred)) {
         trueExpr.columnarEval(batch)
-      } else if (trueExprHasSideEffects && isAllFalse(pred)) {
+      } else if (guardTrue && isAllFalse(pred)) {
         falseExpr.columnarEval(batch)
-      } else if (trueExprHasSideEffects || falseExprHasSideEffects) {
-        conditionalWithSideEffects(batch, pred, gpuTrueExpr, gpuFalseExpr)
       } else {
-        withResourceIfAllowed(trueExpr.columnarEvalAny(batch)) { trueRet =>
-          withResourceIfAllowed(falseExpr.columnarEvalAny(batch)) { falseRet =>
-            val finalRet = (trueRet, falseRet) match {
-              case (t: GpuColumnVector, f: GpuColumnVector) =>
-                pred.getBase.ifElse(t.getBase, f.getBase)
-              case (t: GpuScalar, f: GpuColumnVector) =>
-                pred.getBase.ifElse(t.getBase, f.getBase)
-              case (t: GpuColumnVector, f: GpuScalar) =>
-                pred.getBase.ifElse(t.getBase, f.getBase)
-              case (t: GpuScalar, f: GpuScalar) =>
-                pred.getBase.ifElse(t.getBase, f.getBase)
-              case (t, f) =>
-                throw new IllegalStateException(s"Unexpected inputs" +
-                  s" ($t: ${t.getClass}, $f: ${f.getClass})")
-            }
-            GpuColumnVector.from(finalRet, dataType)
-          }
+        val t = if (guardTrue) {
+          evalOnSelectedRows(batch, pred.getBase, trueExpr)
+        } else {
+          trueExpr.columnarEvalAny(batch)
         }
-      }
-    }
-  }
-
-  /**
-   * When computing conditional expressions on the CPU, the true and false
-   * expressions are evaluated lazily, meaning that the true expression is
-   * only evaluated for rows where the predicate is true, and the false
-   * expression is only evaluated for rows where the predicate is false.
-   * This is important in the case where the expressions can have
-   * side-effects, such as throwing exceptions for invalid inputs.
-   *
-   * This method performs lazy evaluation on the GPU by first filtering the
-   * input batch into two batches - one for rows where the predicate is true
-   * and one for rows where the predicate is false. The expressions are
-   * evaluated against these batches and then the results are combined
-   * back into a single batch using the gather algorithm.
-   */
-  private def conditionalWithSideEffects(
-      batch: ColumnarBatch,
-      pred: GpuColumnVector,
-      gpuTrueExpr: GpuExpression,
-      gpuFalseExpr: GpuExpression): GpuColumnVector = {
-
-    val colTypes = GpuColumnVector.extractTypes(batch)
-
-    // Use boolInverted instead of NOT so null predicates become true,
-    // routing null-condition rows to the false branch (matching CPU
-    // semantics where null is treated as "not true").
-    withResource(boolInverted(pred.getBase)) { inverted =>
-      // evaluate true expression against true batch
-      val tt = withResource(GpuColumnVector.filter(batch, colTypes, pred.getBase)) { trueBatch =>
-        gpuTrueExpr.columnarEvalAny(trueBatch)
-      }
-      withResourceIfAllowed(tt) { _ =>
-        // evaluate false expression against false batch
-        val ff = withResource(GpuColumnVector.filter(batch, colTypes, inverted)) { falseBatch =>
-          gpuFalseExpr.columnarEvalAny(falseBatch)
-        }
-        withResourceIfAllowed(ff) { _ =>
-          val finalRet = (tt, ff) match {
-            case (t: GpuColumnVector, f: GpuColumnVector) =>
-              withResource(gather(pred.getBase, t)) { trueValues =>
-                withResource(gather(inverted, f)) { falseValues =>
-                  pred.getBase.ifElse(trueValues, falseValues)
-                }
-              }
-            case (t: GpuScalar, f: GpuColumnVector) =>
-              withResource(gather(inverted, f)) { falseValues =>
-                pred.getBase.ifElse(t.getBase, falseValues)
-              }
-            case (t: GpuColumnVector, f: GpuScalar) =>
-              withResource(gather(pred.getBase, t)) { trueValues =>
-                pred.getBase.ifElse(trueValues, f.getBase)
-              }
-            case (_: GpuScalar, _: GpuScalar) =>
-              throw new IllegalStateException(
-                "scalar expressions can never have side effects")
+        withResourceIfAllowed(t) { trueRet =>
+          val f = if (guardFalse) {
+            // NULL predicates take the false branch.
+            withResource(boolInverted(pred.getBase))(evalOnSelectedRows(batch, _, falseExpr))
+          } else {
+            falseExpr.columnarEvalAny(batch)
           }
-          GpuColumnVector.from(finalRet, dataType)
+          withResourceIfAllowed(f) { falseRet =>
+            select(pred.getBase, trueRet, falseRet)
+          }
         }
       }
     }
@@ -335,12 +313,12 @@ case class GpuCaseWhen(
     branches.map(_._2.dataType) ++ elseValue.map(_.dataType)
   }
 
-  private lazy val haveSideEffects =
-    branches.exists(_._2.asInstanceOf[GpuExpression].hasSideEffects) ||
-      elseValue.exists(_.asInstanceOf[GpuExpression].hasSideEffects)
+  private lazy val guardValues = branches.exists(b => needsGuard(b._2)) ||
+    elseValue.exists(needsGuard)
+  private lazy val haveSideEffects = guardValues || branches.drop(1).exists(b => needsGuard(b._1))
 
   override protected def selfSplitRetryable: Boolean =
-    !(haveSideEffects && branches.drop(1).exists(b => !b._1.deterministic))
+    !(guardValues && branches.drop(1).exists(b => !b._1.deterministic))
 
   override def nullable: Boolean = {
     // Result is nullable if any of the branch is nullable, or if the else value is nullable
@@ -427,157 +405,67 @@ case class GpuCaseWhen(
     }
   }
 
-  /**
-   * Perform lazy evaluation of each branch so that we only evaluate the THEN expressions
-   * against rows where the WHEN expression is true.
-   */
+  // A matching THEN can itself be null. Track matches separately from the result.
   private def columnarEvalWithSideEffects(batch: ColumnarBatch): GpuColumnVector = {
-    val colTypes = GpuColumnVector.extractTypes(batch)
+    var matched: Option[GpuColumnVector] = None
+    var result: Option[GpuColumnVector] = None
 
-    // track cumulative state of predicate evaluation per row so that we never evaluate expressions
-    // for a row if an earlier expression has already been evaluated to true for that row
-    var cumulativePred: Option[GpuColumnVector] = None
+    def evaluateWhen(expr: Expression): GpuColumnVector = matched match {
+      case None => expr.columnarEval(batch)
+      case Some(prev) =>
+        withResource(boolInverted(prev.getBase)) { remaining =>
+          if (needsGuard(expr)) {
+            evalOnSelectedRows(batch, remaining, expr)
+          } else {
+            withResource(expr.columnarEval(batch)) { pred =>
+              GpuColumnVector.from(remaining.and(pred.getBase), BooleanType)
+            }
+          }
+        }
+    }
 
-    // this variable contains the currently evaluated value for each row and gets updated
-    // as each branch is evaluated
-    var currentValue: Option[GpuColumnVector] = None
+    def updateValue(selected: ColumnVector, expr: Expression): Unit = {
+      val value = if (needsGuard(expr)) {
+        evalOnSelectedRows(batch, selected, expr)
+      } else {
+        expr.columnarEvalAny(batch)
+      }
+      val next = withResourceIfAllowed(value) { v =>
+        result match {
+          case Some(prev) => select(selected, v, prev)
+          case None => withResource(GpuScalar(null, dataType))(select(selected, v, _))
+        }
+      }
+      // The old result must remain owned by the finally block if the merge throws (#16068).
+      withResource(result) { _ => result = Some(next) }
+    }
 
     try {
-      // iterate over the WHEN THEN branches first
-      branches.foreach {
-        case (whenExpr, thenExpr) =>
-          // evaluate the WHEN predicate
-          withResource(whenExpr.columnarEval(batch)) { whenBool =>
-            // we only want to evaluate where this WHEN is true and no previous WHEN has been true
-            val firstTrueWhen = isFirstTrueWhen(cumulativePred, whenBool)
-
-            withResource(firstTrueWhen) { _ =>
-              if (isAllTrue(firstTrueWhen)) {
-                // if this WHEN predicate is true for all rows and no previous predicate has
-                // been true then we can return immediately
-                return thenExpr.columnarEval(batch)
-              }
-              val thenValues = filterEvaluateWhenThen(colTypes, batch, firstTrueWhen.getBase,
-                thenExpr)
-              withResource(thenValues) { _ =>
-                currentValue = Some(calcCurrentValue(currentValue, firstTrueWhen, thenValues))
-              }
-              cumulativePred = Some(calcCumulativePredicate(
-                cumulativePred, whenBool, firstTrueWhen))
-
-              if (isAllTrue(cumulativePred.get)) {
-                // no need to process any more branches or the else condition
-                return currentValue.get.incRefCount()
-              }
-            }
+      val it = branches.iterator
+      var done = batch.numRows() == 0
+      while (!done && it.hasNext) {
+        val (whenExpr, thenExpr) = it.next()
+        withResource(evaluateWhen(whenExpr)) { selected =>
+          updateValue(selected.getBase, thenExpr)
+          val next = matched match {
+            case None => selected.incRefCount()
+            case Some(prev) =>
+              GpuColumnVector.from(prev.getBase.binaryOp(BinaryOp.NULL_LOGICAL_OR,
+                selected.getBase, DType.BOOL8), BooleanType)
           }
-      }
-
-      // invert the cumulative predicate to get the ELSE predicate
-      withResource(boolInverted(cumulativePred.get.getBase)) { elsePredNoNulls =>
-        elseValue match {
-          case Some(expr) =>
-            if (isAllFalse(cumulativePred.get)) {
-              expr.columnarEval(batch)
-            } else {
-              val elseValues = filterEvaluateWhenThen(colTypes, batch, elsePredNoNulls, expr)
-              withResource(elseValues) { _ =>
-                GpuColumnVector.from(elsePredNoNulls.ifElse(
-                  elseValues, currentValue.get.getBase), dataType)
-              }
-            }
-
-          case None =>
-            // if there is no ELSE condition then we return NULL for any rows not matched by
-            // previous branches
-            withResource(GpuScalar.from(null, dataType)) { nullScalar =>
-              if (isAllFalse(cumulativePred.get)) {
-                GpuColumnVector.from(nullScalar, elsePredNoNulls.getRowCount.toInt, dataType)
-              } else {
-                GpuColumnVector.from(
-                  elsePredNoNulls.ifElse(nullScalar, currentValue.get.getBase),
-                    dataType)
-              }
-            }
+          withResource(matched) { _ => matched = Some(next) }
+          done = isAllTrue(next)
         }
       }
+      if (!done) {
+        elseValue.foreach { expr =>
+          withResource(boolInverted(matched.get.getBase))(updateValue(_, expr))
+        }
+      }
+      result.map(_.incRefCount()).getOrElse(GpuColumnVector.fromNull(0, dataType))
     } finally {
-      currentValue.foreach(_.safeClose())
-      cumulativePred.foreach(_.safeClose())
-    }
-  }
-
-  /**
-   * Filter the batch to just the rows where the WHEN condition is true and
-   * then evaluate the THEN expression.
-   */
-  private def filterEvaluateWhenThen(
-      colTypes: Array[DataType],
-      batch: ColumnarBatch,
-      whenBool: ColumnVector,
-      thenExpr: Expression): ColumnVector = {
-    val filteredBatch = GpuColumnVector.filter(batch, colTypes, whenBool)
-    val thenValues = withResource(filteredBatch) { trueBatch =>
-      thenExpr.columnarEval(trueBatch)
-    }
-    withResource(thenValues) { _ =>
-      gather(whenBool, thenValues)
-    }
-  }
-
-  /**
-   * Calculate the cumulative predicate so far using the logical expression
-   * `prevPredicate OR thisPredicate`.
-   */
-  private def calcCumulativePredicate(
-      cumulativePred: Option[GpuColumnVector],
-      whenBool: GpuColumnVector,
-      firstTrueWhen: GpuColumnVector): GpuColumnVector = {
-    cumulativePred match {
-      case Some(prev) =>
-        withResource(prev) { _ =>
-          val result = prev.getBase.binaryOp(BinaryOp.NULL_LOGICAL_OR,
-            whenBool.getBase, DType.BOOL8)
-          GpuColumnVector.from(result, DataTypes.BooleanType)
-        }
-      case _ =>
-        firstTrueWhen.incRefCount()
-    }
-  }
-
-  /**
-   * Calculate the current values by merging the THEN values for this branch (where the WHEN
-   * predicate was true) with the previous values.
-   */
-  private def calcCurrentValue(
-      prevValue: Option[GpuColumnVector],
-      whenBool: GpuColumnVector,
-      thenValues: ColumnVector): GpuColumnVector = {
-    prevValue match {
-      case Some(v) =>
-        withResource(v) { _ =>
-          GpuColumnVector.from(whenBool.getBase.ifElse(thenValues, v.getBase), dataType)
-        }
-      case _ =>
-        GpuColumnVector.from(thenValues.incRefCount(), dataType)
-    }
-  }
-
-  /**
-   * Determine for each row whether this is the first WHEN predicate so far to evaluate to true
-   */
-  private def isFirstTrueWhen(
-      cumulativePred: Option[GpuColumnVector],
-      whenBool: GpuColumnVector): GpuColumnVector = {
-    cumulativePred match {
-      case Some(prev) =>
-        withResource(boolInverted(prev.getBase)) { notPrev =>
-          withResource(replaceNulls(whenBool.getBase, false)) { whenReplaced =>
-            GpuColumnVector.from(whenReplaced.and(notPrev), DataTypes.BooleanType)
-          }
-        }
-      case None =>
-        whenBool.incRefCount()
+      result.foreach(_.safeClose())
+      matched.foreach(_.safeClose())
     }
   }
 
